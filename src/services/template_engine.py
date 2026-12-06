@@ -15,8 +15,9 @@ DOMAIN REPRESENTATION MATRIX:
 """
 
 import os
+import re
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 from jinja2 import Environment, FileSystemLoader
 
 
@@ -42,6 +43,111 @@ def slugify_domain(text: str) -> str:
         'я': 'ya', 'і': 'i', 'ў': 'u', ' ': '-'
     }
     return ''.join(mapping.get(char, char) for char in text.lower())
+
+
+def clean_subdomain_name(raw_name: str, parent_domain: str = "") -> str:
+    """
+    Normalizes a user-entered subdomain label relative to its parent domain.
+
+    Strips protocol, whitespace, trailing dots, and accidental parent domain suffix
+    (e.g., 'shop.example.com' with parent 'example.com' -> 'shop').
+    """
+    name = (raw_name or "").strip().lower()
+    name = re.sub(r"^https?://", "", name)
+    name = name.split("/")[0].strip(".")
+
+    parent = (parent_domain or "").strip().lower().strip(".")
+    if parent and name.endswith(f".{parent}"):
+        name = name[: -(len(parent) + 1)].strip(".")
+    return name
+
+
+def sanitize_hcl_identifier(text: str) -> str:
+    """Builds a deterministic, HCL-safe Terraform resource identifier from a subdomain name."""
+    slug = slugify_domain(text)
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", slug).strip("_")
+    cleaned = re.sub(r"_+", "_", cleaned)
+    return f"sub_{cleaned or 'record'}"
+
+
+def normalize_subdomains(
+    raw_subdomains: Any,
+    default_ip: str,
+    parent_domain: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes site subdomain definitions from config.yaml into render-ready DNS records.
+
+    Supports both rich dict entries ({name, type, content/ip, proxied}) and shorthand strings.
+    Skips reserved apex ('@') and canonical ('www') names already managed by root_a/www_a.
+    """
+    if not isinstance(raw_subdomains, list):
+        return []
+
+    normalized: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+    used_tf_ids: set[str] = set()
+
+    for entry in raw_subdomains:
+        if isinstance(entry, str):
+            raw_name = entry
+            rec_type = "A"
+            raw_content = ""
+            proxied = True
+        elif isinstance(entry, dict):
+            raw_name = str(entry.get("name", ""))
+            rec_type = str(entry.get("type", "A")).strip().upper()
+            if rec_type not in ("A", "CNAME"):
+                rec_type = "A"
+            raw_content = str(entry.get("content") or entry.get("ip") or "").strip()
+            proxied = bool(entry.get("proxied", True))
+        else:
+            continue
+
+        name = clean_subdomain_name(raw_name, parent_domain)
+        if not name or name in ("@", "www") or name in seen_names:
+            continue
+
+        # Encode Cyrillic/IDN subdomain labels to ASCII Punycode for Cloudflare DNS API
+        try:
+            dns_name = name.encode("idna").decode("utf-8")
+        except Exception:
+            dns_name = name
+
+        if rec_type == "A":
+            resolved_content = raw_content or default_ip
+        else:
+            cleaned_target = re.sub(r"^https?://", "", raw_content).split("/")[0].strip(".")
+            try:
+                resolved_content = cleaned_target.encode("idna").decode("utf-8") if cleaned_target else ""
+            except Exception:
+                resolved_content = cleaned_target
+
+        if not resolved_content:
+            continue
+
+        base_tf_id = sanitize_hcl_identifier(name)
+        tf_id = base_tf_id
+        suffix = 2
+        while tf_id in used_tf_ids:
+            tf_id = f"{base_tf_id}_{suffix}"
+            suffix += 1
+
+        seen_names.add(name)
+        used_tf_ids.add(tf_id)
+
+        normalized.append(
+            {
+                "name": name,
+                "dns_name": dns_name,
+                "tf_id": tf_id,
+                "type": rec_type,
+                "resolved_content": resolved_content,
+                "proxied": proxied,
+            }
+        )
+
+    return normalized
 
 
 class TemplateEngine:
@@ -142,15 +248,24 @@ class TemplateEngine:
         site_dir.mkdir(parents=True, exist_ok=True)
 
         # Build template binding context
+        subdomains = normalize_subdomains(
+            site_data.get("subdomains", []),
+            default_ip=site_data.get("ip", ""),
+            parent_domain=domain,
+        )
+        # Edge redirects always require Cloudflare proxy; main sites honor settings.proxied (default True)
+        root_proxied = True if site_data.get("type") != "main" else bool(settings.get("proxied", True))
         context = {
             "zone_id": site_data.get('zone_id'),
             "ip": site_data.get('ip', ''),
+            "root_proxied": root_proxied,
             "domain": domain,
             "domain_puny": site_data.get('domain_puny', domain),
             "cms": site_data.get('cms', ''),
             "target_site": site_data.get('target_site', ''),
             "target_path": site_data.get('target_path', ''),
             "whitelist_ips": site_data.get("whitelist_ips", []),
+            "subdomains": subdomains,
             "custom_waf": site_data.get('custom_waf', {}),
             "settings": settings,
             "no_wildcard": no_wildcard,

@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from src.api.cloudflare_client import CloudflareClient
 from src.core.config_manager import ConfigManager
 from src.core.i18n import I18n
-from src.services.template_engine import TemplateEngine, slugify_domain
+from src.services.template_engine import TemplateEngine, clean_subdomain_name, slugify_domain
 from src.services.terraform_runner import TerraformRunner
 
 # Load local environment secrets (.env) for development portability
@@ -37,14 +37,63 @@ SHARED_TF_DIR = BASE_DIR / "_shared_tf"
 TEMPLATES_DIR = BASE_DIR / "_templates"
 PLUGIN_CACHE_DIR = BASE_DIR / "tf_plugin_cache"
 TF_EXE = BASE_DIR / "terraform.exe"
+CF_ICON_PATH = BASE_DIR / "cloudflare.svg"
 
 # WORKAROUND: Robust discovery of locales folder supporting both root and src/ layouts
 LOCALES_DIR = BASE_DIR / "src" / "locales"
 if not LOCALES_DIR.exists():
     LOCALES_DIR = BASE_DIR / "locales"
 
-# Configure root Streamlit viewport
-st.set_page_config(page_title="Cloudflare IaC Portal", layout="wide", page_icon="☁️")
+# Configure root Streamlit viewport with official Cloudflare SVG favicon
+st.set_page_config(
+    page_title="Cloudflare IaC Portal",
+    layout="wide",
+    page_icon=str(CF_ICON_PATH) if CF_ICON_PATH.exists() else "☁️",
+)
+
+
+def cf_cloud_svg(proxied: bool, width: int = 24, height: int = 14) -> str:
+    """Renders Cloudflare-style DNS cloud SVG (orange #F38020 when proxied, grey #94A3B8 when DNS Only)."""
+    color = "#F38020" if proxied else "#94A3B8"
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 22" '
+        f'width="{width}" height="{height}" style="vertical-align:middle;flex-shrink:0;">'
+        f'<path fill="{color}" d="M32.6 11.4c-.4 0-.8.05-1.15.14C30.7 6.7 26.5 3 21.4 3'
+        f'c-4.2 0-7.8 2.5-9.35 6.1-.8-.35-1.68-.55-2.6-.55-3.15 0-5.75 2.3-6.25 5.3'
+        f'C1.35 14.4 0 16.1 0 18.1 0 20.25 1.75 22 3.9 22h28.7c3 0 5.4-2.35 5.4-5.3'
+        f's-2.4-5.3-5.4-5.3z"/></svg>'
+    )
+
+
+def cf_cloud_badge(proxied: bool, label: str = "") -> str:
+    """Renders a high-contrast orange/grey pill badge with Cloudflare SVG cloud."""
+    if proxied:
+        bg = "rgba(243, 128, 32, 0.14)"
+        border = "rgba(243, 128, 32, 0.55)"
+        fg = "#EA580C"
+    else:
+        bg = "rgba(148, 163, 184, 0.14)"
+        border = "rgba(148, 163, 184, 0.45)"
+        fg = "#64748B"
+    svg = cf_cloud_svg(proxied, width=22, height=13)
+    text_html = f'<span style="font-weight:600;font-size:12.5px;color:{fg};line-height:1;">{label}</span>' if label else ""
+    return (
+        f'<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;'
+        f'border-radius:999px;background:{bg};border:1px solid {border};vertical-align:middle;">'
+        f'{svg}{text_html}</span>'
+    )
+
+
+def cf_logo_html(size: int = 30) -> str:
+    """Renders the local cloudflare.svg logo cleanly for inline header use."""
+    if CF_ICON_PATH.exists():
+        raw_svg = CF_ICON_PATH.read_text(encoding="utf-8", errors="ignore")
+        start_idx = raw_svg.find("<svg")
+        if start_idx != -1:
+            svg_tag = raw_svg[start_idx:]
+            svg_tag = svg_tag.replace('width="800px"', f'width="{size}px"').replace('height="800px"', f'height="{size}px"')
+            return svg_tag
+    return cf_cloud_svg(True, width=size, height=int(size * 0.58))
 
 # WORKAROUND: Intercept solitary 'C' keydown and auto-dismiss Streamlit's cache modal
 components.html(
@@ -174,7 +223,13 @@ global_defaults = config.get("global_defaults", {})
 
 
 # --- SIDEBAR (PURE ID-DRIVEN) ---
-st.sidebar.title("☁️ CF Manager")
+st.sidebar.markdown(
+    f'<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">'
+    f'{cf_logo_html(32)}'
+    f'<span style="font-size:22px;font-weight:700;line-height:1.1;">CF Manager</span>'
+    f'</div>',
+    unsafe_allow_html=True,
+)
 
 # Language switcher with instant reactive rerun trigger
 lang_options = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English"}
@@ -222,12 +277,54 @@ if active_tab == "dashboard":
 
         with st.container(border=True):
             cms_title = main_data.get('cms', 'unknown').upper()
-            st.markdown(f"### {status_icon} 🏢 **{main_domain}** &nbsp; `[{cms_title}]` &nbsp; {ssl_badge}")
-            
+            eff_settings = global_defaults.copy()
+            if main_data.get("custom_settings"):
+                eff_settings.update(main_data["custom_settings"])
+            is_root_proxied = bool(eff_settings.get("proxied", True))
+            root_proxy_lbl = i18n.t("subdomains.proxied_badge") if is_root_proxied else i18n.t("subdomains.dns_only_badge")
+            root_proxy_pill = cf_cloud_badge(is_root_proxied, root_proxy_lbl)
+
+            st.markdown(
+                f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:6px;">'
+                f'<span style="font-size:20px;font-weight:700;">{status_icon} 🏢 {main_domain}</span>'
+                f'<code style="font-size:12px;">[{cms_title}]</code>'
+                f'<code style="font-size:12px;">{ssl_badge.strip("`")}</code>'
+                f'{root_proxy_pill}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
             ip_lbl = i18n.t("dashboard.ip_label")
             zone_lbl = i18n.t("dashboard.zone_label")
             folder_lbl = i18n.t("dashboard.folder_label")
             st.caption(f"**{ip_lbl}** `{main_data.get('ip')}` | **{zone_lbl}** `{main_data.get('zone_id')}` | **{folder_lbl}** `{folder_name}`")
+
+            # Custom subdomains summary badges with orange/grey SVG clouds
+            site_subs = main_data.get("subdomains", [])
+            if site_subs:
+                sub_chips = []
+                for s_item in site_subs:
+                    if isinstance(s_item, str):
+                        s_name, s_type, s_content, s_proxied = s_item, "A", "", True
+                    else:
+                        s_name = s_item.get("name", "")
+                        s_type = str(s_item.get("type", "A")).upper()
+                        s_content = (s_item.get("content") or s_item.get("ip") or "").strip()
+                        s_proxied = bool(s_item.get("proxied", True))
+                    if not s_name:
+                        continue
+                    target_suffix = f" → {s_content}" if s_content else ""
+                    chip_text = f"{s_name}.{main_domain} ({s_type}{target_suffix})"
+                    sub_chips.append(cf_cloud_badge(s_proxied, chip_text))
+                if sub_chips:
+                    sub_lbl = i18n.t("dashboard.subdomains_label")
+                    st.markdown(
+                        f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:4px 0 6px 18px;">'
+                        f'<span style="font-size:13px;font-weight:600;">🌐 {sub_lbl}</span>'
+                        + "".join(sub_chips)
+                        + "</div>",
+                        unsafe_allow_html=True,
+                    )
 
             # Topology tree: Correlate and display 301/302 mirrors subordinate to this primary tenant
             mirrors = {k: v for k, v in sites.items() if v.get("type") == "redirect" and v.get("target_site") == main_domain}
@@ -328,8 +425,18 @@ elif active_tab == "zone_settings":
             col1, col2 = st.columns(2)
 
             with col1:
+                cur_root_proxied = bool(current_settings.get("proxied", True))
+                cur_proxy_lbl = i18n.t("subdomains.proxied_badge") if cur_root_proxied else i18n.t("subdomains.dns_only_badge")
+                st.markdown(cf_cloud_badge(cur_root_proxied, cur_proxy_lbl), unsafe_allow_html=True)
+                root_proxied = st.toggle(
+                    i18n.t("zone_settings.proxied_label"),
+                    value=cur_root_proxied,
+                    help=i18n.t("zone_settings.proxied_help"),
+                )
+                if not root_proxied:
+                    st.warning(i18n.t("zone_settings.proxied_off_warn"))
                 always_https = st.toggle(
-                    i18n.t("zone_settings.always_https_label"), 
+                    i18n.t("zone_settings.always_https_label"),
                     value=current_settings.get("always_https", True)
                 )
                 browser_check = st.toggle(
@@ -416,6 +523,7 @@ elif active_tab == "zone_settings":
                 st.error(i18n.t("zone_settings.err_empty_ip"))
                 st.stop()
             new_settings = {
+                "proxied": root_proxied,
                 "always_https": always_https,
                 "browser_check": browser_check,
                 "email_obfuscation": email_obfus,
@@ -449,7 +557,8 @@ elif active_tab == "zone_settings":
             else:
                 st.session_state.config["sites"][target]["ip"] = new_ip
                 # Compute and store minimal delta overrides against global defaults
-                custom = {k: v for k, v in new_settings.items() if v != global_defaults.get(k)}
+                defaults_ref = {"proxied": True, **global_defaults}
+                custom = {k: v for k, v in new_settings.items() if v != defaults_ref.get(k)}
                 st.session_state.config["sites"][target]["custom_settings"] = custom
                 st.session_state.config["sites"][target]["has_custom_ssl"] = custom_ssl_toggle
                 if not custom_ssl_toggle:
@@ -491,6 +600,118 @@ elif active_tab == "zone_settings":
                     st.code(cert_content, language="text")
                     st.markdown(f"**{i18n.t('zone_settings.key_label')}**")
                     st.code(key_content, language="text")
+
+            # REACTIVE SUBDOMAINS MANAGEMENT (OUTSIDE MAIN ZONE FORM)
+            st.markdown("---")
+            with st.container(border=True):
+                st.markdown(f"#### {i18n.t('subdomains.title')}")
+                st.caption(i18n.t("subdomains.caption"))
+
+                site_subdomains = list(site_data.get("subdomains", []))
+                main_site_ip = site_data.get("ip", "")
+
+                if not site_subdomains:
+                    st.info(i18n.t("subdomains.empty_info"))
+                else:
+                    for idx, raw_sub in enumerate(site_subdomains):
+                        if isinstance(raw_sub, str):
+                            s_name, s_type, s_content, s_proxied = raw_sub, "A", "", True
+                        else:
+                            s_name = str(raw_sub.get("name", ""))
+                            s_type = str(raw_sub.get("type", "A")).upper()
+                            s_content = str(raw_sub.get("content") or raw_sub.get("ip") or "").strip()
+                            s_proxied = bool(raw_sub.get("proxied", True))
+
+                        c_host, c_target, c_proxy, c_switch, c_del = st.columns([2.8, 2.2, 1.5, 0.8, 0.6])
+                        with c_host:
+                            st.markdown(f"**`{s_name}.{target}`** &nbsp; `[{s_type}]`")
+                        with c_target:
+                            if s_content:
+                                st.markdown(f"`{s_content}`")
+                            else:
+                                st.caption(i18n.t("subdomains.inherit_ip").format(ip=main_site_ip))
+                        with c_proxy:
+                            badge_lbl = i18n.t("subdomains.proxied_badge") if s_proxied else i18n.t("subdomains.dns_only_badge")
+                            st.markdown(cf_cloud_badge(s_proxied, badge_lbl), unsafe_allow_html=True)
+                        with c_switch:
+                            new_proxied = st.toggle(
+                                badge_lbl,
+                                value=s_proxied,
+                                key=f"toggle_proxy_{target}_{idx}",
+                                help=i18n.t("subdomains.toggle_proxy_help"),
+                                label_visibility="collapsed",
+                            )
+                            if new_proxied != s_proxied:
+                                updated_list = []
+                                for j, item in enumerate(site_subdomains):
+                                    norm_item = {"name": item, "type": "A", "content": "", "proxied": True} if isinstance(item, str) else dict(item)
+                                    if j == idx:
+                                        norm_item["proxied"] = new_proxied
+                                    updated_list.append(norm_item)
+                                st.session_state.config["sites"][target]["subdomains"] = updated_list
+                                config_mgr.save_config(st.session_state.config)
+                                st.session_state[f"sub_notice_{target}"] = ("info", i18n.t("subdomains.apply_proxy_hint"))
+                                st.rerun()
+                        with c_del:
+                            if st.button("🗑️", key=f"del_sub_{target}_{idx}", help=i18n.t("subdomains.delete_help"), use_container_width=True):
+                                updated_list = [item for j, item in enumerate(site_subdomains) if j != idx]
+                                st.session_state.config["sites"][target]["subdomains"] = updated_list
+                                config_mgr.save_config(st.session_state.config)
+                                st.session_state[f"sub_notice_{target}"] = ("info", i18n.t("subdomains.deleted_info").format(fqdn=f"{s_name}.{target}"))
+                                st.rerun()
+
+                if f"sub_notice_{target}" in st.session_state:
+                    n_kind, n_msg = st.session_state.pop(f"sub_notice_{target}")
+                    if n_kind == "success":
+                        st.success(n_msg)
+                    else:
+                        st.info(n_msg)
+
+                with st.form(f"add_subdomain_inline_{target}", clear_on_submit=True):
+                    st.markdown(f"**{i18n.t('subdomains.add_title')}**")
+                    f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.1, 2.5, 1.2])
+                    with f_col1:
+                        inline_sub_name = st.text_input(i18n.t("subdomains.name_input"), placeholder="shop")
+                    with f_col2:
+                        inline_sub_type = st.selectbox(i18n.t("subdomains.type_input"), options=["A", "CNAME"])
+                    with f_col3:
+                        inline_sub_content = st.text_input(i18n.t("subdomains.content_input"), placeholder=main_site_ip)
+                    with f_col4:
+                        st.write("")
+                        st.write("")
+                        inline_sub_proxied = st.checkbox(i18n.t("subdomains.proxied_input"), value=True)
+
+                    if st.form_submit_button(i18n.t("subdomains.add_btn")):
+                        cleaned_sub = clean_subdomain_name(inline_sub_name, target)
+                        cleaned_content = inline_sub_content.strip()
+                        existing_names = {
+                            clean_subdomain_name(s if isinstance(s, str) else s.get("name", ""), target)
+                            for s in site_subdomains
+                        }
+                        if not cleaned_sub:
+                            st.error(i18n.t("add_domain.err_subdomain_empty"))
+                        elif cleaned_sub in ("@", "www"):
+                            st.error(i18n.t("add_domain.err_subdomain_reserved"))
+                        elif cleaned_sub in existing_names:
+                            st.error(i18n.t("add_domain.err_subdomain_exists").format(sub=cleaned_sub, domain=target))
+                        elif inline_sub_type == "CNAME" and not cleaned_content:
+                            st.error(i18n.t("add_domain.err_cname_empty"))
+                        else:
+                            new_sub_entry = {
+                                "name": cleaned_sub,
+                                "type": inline_sub_type,
+                                "content": cleaned_content,
+                                "proxied": inline_sub_proxied,
+                            }
+                            updated_list = [
+                                {"name": s, "type": "A", "content": "", "proxied": True} if isinstance(s, str) else dict(s)
+                                for s in site_subdomains
+                            ]
+                            updated_list.append(new_sub_entry)
+                            st.session_state.config["sites"][target]["subdomains"] = updated_list
+                            config_mgr.save_config(st.session_state.config)
+                            st.session_state[f"sub_notice_{target}"] = ("success", i18n.t("subdomains.added_success").format(fqdn=f"{cleaned_sub}.{target}"))
+                            st.rerun()
 
     elif site_type == "redirect":
         if is_global:
@@ -618,19 +839,54 @@ elif active_tab == "add_domain":
     st.title(i18n.t("add_domain.title"))
 
     with st.container(border=True):
-        domain_input = st.text_input(i18n.t("add_domain.domain_label")).strip().lower()
+        type_options = ["main", "redirect", "subdomain"]
+        chosen_type = st.radio(
+            i18n.t("add_domain.site_type_label"),
+            options=type_options,
+            format_func=lambda x: i18n.t(f"add_domain.type_{x}"),
+            horizontal=True,
+        )
+        is_main = chosen_type == "main"
+        is_subdomain = chosen_type == "subdomain"
 
-        col1, col2 = st.columns(2)
-        with col1:
-            type_options = ["main", "redirect"]
-            chosen_type = st.radio(
-                i18n.t("add_domain.site_type_label"),
-                options=type_options,
-                format_func=lambda x: i18n.t(f"add_domain.type_{x}")
-            )
-            is_main = chosen_type == "main"
+        st.markdown("---")
 
-        with col2:
+        if is_subdomain:
+            main_sites_list = [k for k, v in sites.items() if v.get("type") == "main"]
+            if not main_sites_list:
+                st.error(i18n.t("add_domain.no_main_sites_err"))
+                submit_subdomain = False
+            else:
+                col_s1, col_s2 = st.columns(2)
+                with col_s1:
+                    parent_site = st.selectbox(i18n.t("add_domain.parent_site_label"), main_sites_list)
+                    sub_rec_type = st.selectbox(i18n.t("add_domain.subdomain_type_label"), options=["A", "CNAME"])
+                with col_s2:
+                    raw_sub_input = st.text_input(i18n.t("add_domain.subdomain_name_label"), placeholder="shop")
+                    preview_sub = clean_subdomain_name(raw_sub_input, parent_site)
+                    if preview_sub:
+                        st.info(i18n.t("add_domain.subdomain_preview").format(fqdn=f"{preview_sub}.{parent_site}", parent=parent_site))
+
+                parent_ip = sites[parent_site].get("ip", "")
+                if sub_rec_type == "A":
+                    sub_content_input = st.text_input(
+                        i18n.t("add_domain.subdomain_ip_label").format(ip=parent_ip),
+                        placeholder=parent_ip,
+                    ).strip()
+                else:
+                    sub_content_input = st.text_input(
+                        i18n.t("add_domain.subdomain_cname_label"),
+                        placeholder="target.service.com",
+                    ).strip()
+
+                sub_proxied_input = st.checkbox(i18n.t("add_domain.subdomain_proxied_label"), value=True)
+                submit_subdomain = st.button(i18n.t("add_domain.submit_subdomain_btn"), type="primary", use_container_width=True)
+
+            submit_domain = False
+        else:
+            submit_subdomain = False
+            domain_input = st.text_input(i18n.t("add_domain.domain_label")).strip().lower()
+
             if is_main:
                 cms_options = {
                     "joomla": "Joomla",
@@ -650,39 +906,86 @@ elif active_tab == "add_domain":
                     target_site = None
                     target_path = ""
                 else:
-                    target_site = st.selectbox(i18n.t("add_domain.target_site_label"), main_sites_list)
-                    target_path = st.text_input(i18n.t("add_domain.target_path_label")).strip()
+                    col_r1, col_r2 = st.columns(2)
+                    with col_r1:
+                        target_site = st.selectbox(i18n.t("add_domain.target_site_label"), main_sites_list)
+                    with col_r2:
+                        target_path = st.text_input(i18n.t("add_domain.target_path_label")).strip()
 
-        server_ip = st.text_input(i18n.t("add_domain.server_ip_label"))
+            server_ip = st.text_input(i18n.t("add_domain.server_ip_label")).strip()
 
-        has_custom_ssl_choice = False
-        if is_main:
-            ssl_strategies = ["origin", "custom"]
-            chosen_ssl = st.radio(
-                i18n.t("add_domain.ssl_choice_label"),
-                options=ssl_strategies,
-                format_func=lambda x: i18n.t(f"add_domain.ssl_choice_{x}")
+            bulk_subdomains_input = ""
+            has_custom_ssl_choice = False
+            if is_main:
+                bulk_subdomains_input = st.text_input(
+                    i18n.t("add_domain.subdomains_bulk_label"),
+                    placeholder="shop, lk, crm",
+                ).strip()
+                ssl_strategies = ["origin", "custom"]
+                chosen_ssl = st.radio(
+                    i18n.t("add_domain.ssl_choice_label"),
+                    options=ssl_strategies,
+                    format_func=lambda x: i18n.t(f"add_domain.ssl_choice_{x}")
+                )
+                has_custom_ssl_choice = chosen_ssl == "custom"
+
+            st.markdown("---")
+            st.subheader(i18n.t("add_domain.cf_integration_title"))
+
+            methods = ["auto", "manual"]
+            creation_method = st.radio(
+                i18n.t("add_domain.creation_method_label"),
+                options=methods,
+                format_func=lambda x: i18n.t(f"add_domain.method_{x}")
             )
-            has_custom_ssl_choice = chosen_ssl == "custom"
 
-        st.markdown("---")
-        st.subheader(i18n.t("add_domain.cf_integration_title"))
+            manual_zone_id = ""
+            if creation_method == "manual":
+                manual_zone_id = st.text_input(i18n.t("add_domain.manual_zone_input"))
 
-        methods = ["auto", "manual"]
-        creation_method = st.radio(
-            i18n.t("add_domain.creation_method_label"),
-            options=methods,
-            format_func=lambda x: i18n.t(f"add_domain.method_{x}")
-        )
+            submit_domain = st.button(i18n.t("add_domain.submit_btn"), type="primary", use_container_width=True)
 
-        manual_zone_id = ""
-        if creation_method == "manual":
-            manual_zone_id = st.text_input(i18n.t("add_domain.manual_zone_input"))
-
-        submit_domain = st.button(i18n.t("add_domain.submit_btn"), type="primary", use_container_width=True)
-# Встроенная памятка для пользователя по дожиму безопасности
+    # Встроенная памятка для пользователя по дожиму безопасности
     with st.expander(i18n.t("add_domain.manual_hardening_expander")):
         st.markdown(i18n.t("add_domain.manual_hardening_content"))
+
+    if is_subdomain and submit_subdomain:
+        cleaned_sub = clean_subdomain_name(raw_sub_input, parent_site)
+        existing_subs = list(st.session_state.config["sites"][parent_site].get("subdomains", []))
+        existing_names = {
+            clean_subdomain_name(s if isinstance(s, str) else s.get("name", ""), parent_site)
+            for s in existing_subs
+        }
+
+        if not cleaned_sub:
+            st.error(i18n.t("add_domain.err_subdomain_empty"))
+        elif cleaned_sub in ("@", "www"):
+            st.error(i18n.t("add_domain.err_subdomain_reserved"))
+        elif cleaned_sub in existing_names:
+            st.error(i18n.t("add_domain.err_subdomain_exists").format(sub=cleaned_sub, domain=parent_site))
+        elif sub_rec_type == "CNAME" and not sub_content_input:
+            st.error(i18n.t("add_domain.err_cname_empty"))
+        else:
+            normalized_list = [
+                {"name": s, "type": "A", "content": "", "proxied": True} if isinstance(s, str) else dict(s)
+                for s in existing_subs
+            ]
+            normalized_list.append(
+                {
+                    "name": cleaned_sub,
+                    "type": sub_rec_type,
+                    "content": sub_content_input,
+                    "proxied": sub_proxied_input,
+                }
+            )
+            st.session_state.config["sites"][parent_site]["subdomains"] = normalized_list
+            config_mgr.save_config(st.session_state.config)
+
+            st.balloons()
+            fqdn = f"{cleaned_sub}.{parent_site}"
+            st.success(i18n.t("add_domain.success_subdomain_added").format(fqdn=fqdn, parent=parent_site))
+            st.warning(i18n.t("add_domain.subdomain_next_step").format(parent=parent_site))
+
     if submit_domain:
         if not domain_input or not server_ip:
             st.error(i18n.t("add_domain.err_empty_fields"))
@@ -741,6 +1044,16 @@ elif active_tab == "add_domain":
                     new_site_data["has_custom_ssl"] = has_custom_ssl_choice
                     new_site_data["origin_ca"] = not has_custom_ssl_choice
                     new_site_data["custom_settings"] = {}
+                    if bulk_subdomains_input:
+                        parsed_subs = []
+                        seen_bulk = set()
+                        for token in bulk_subdomains_input.split(","):
+                            c_sub = clean_subdomain_name(token, domain_input)
+                            if c_sub and c_sub not in ("@", "www") and c_sub not in seen_bulk:
+                                seen_bulk.add(c_sub)
+                                parsed_subs.append({"name": c_sub, "type": "A", "content": "", "proxied": True})
+                        if parsed_subs:
+                            new_site_data["subdomains"] = parsed_subs
                 else:
                     new_site_data["target_site"] = target_site
                     if target_path and not target_path.startswith("/"):
@@ -974,7 +1287,86 @@ elif active_tab == "tools":
                             st.error(i18n.t("tools.purge_err").format(domain=domain_name, err=err))
                 st.balloons()
 
-    # --- 2. ВЫВОД ИЗ ЭКСПЛУАТАЦИИ И КАСКАДНОЕ УДАЛЕНИЕ САЙТА ---
+    # --- 2. CLOUDFLARE PROXY PAUSE / RESUME (REST API) ---
+    st.markdown("---")
+    with st.container(border=True):
+        st.markdown(
+            f'<div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">'
+            f'{cf_cloud_svg(True, width=28, height=16)}'
+            f'<h3 style="margin:0;padding:0;">{i18n.t("tools.proxy_pause_title")}</h3>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(i18n.t("tools.proxy_pause_caption"))
+        st.info(i18n.t("tools.proxy_ssl_note"))
+
+        PROXY_ALL_KEY = "__ALL_MAIN_PROXY__"
+        proxy_targets = [PROXY_ALL_KEY] + main_sites_list
+
+        def format_proxy_target(x):
+            return i18n.t("tools.all_main_sites") if x == PROXY_ALL_KEY else x
+
+        selected_proxy_target = st.selectbox(
+            i18n.t("tools.select_proxy_target"),
+            proxy_targets,
+            format_func=format_proxy_target,
+            key="proxy_pause_target_select",
+        )
+
+        col_p1, col_p2, col_p3 = st.columns(3)
+        with col_p1:
+            do_pause_proxy = st.button(i18n.t("tools.proxy_pause_btn"), use_container_width=True)
+        with col_p2:
+            do_resume_proxy = st.button(i18n.t("tools.proxy_resume_btn"), type="primary", use_container_width=True)
+        with col_p3:
+            do_check_proxy = st.button(i18n.t("tools.proxy_check_btn"), use_container_width=True)
+
+        if do_pause_proxy or do_resume_proxy or do_check_proxy:
+            if not cf_client:
+                st.error(i18n.t("tools.no_token"))
+            else:
+                if selected_proxy_target == PROXY_ALL_KEY:
+                    target_zones = [(k, v.get("zone_id")) for k, v in sites.items() if v.get("type") == "main"]
+                else:
+                    target_zones = [(selected_proxy_target, sites[selected_proxy_target].get("zone_id"))]
+
+                if do_check_proxy:
+                    st.markdown(f"**{i18n.t('tools.proxy_status_title')}**")
+                    for domain_name, z_id in target_zones:
+                        if not z_id:
+                            continue
+                        ok, is_paused, err = cf_client.get_zone_status(z_id)
+                        if ok:
+                            is_proxied_now = not is_paused
+                            lbl = i18n.t("tools.proxy_status_active") if is_proxied_now else i18n.t("tools.proxy_status_paused")
+                            st.markdown(
+                                f'<div style="display:flex;align-items:center;gap:10px;margin:4px 0;">'
+                                f'{cf_cloud_badge(is_proxied_now, lbl)} <strong>{domain_name}</strong>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.error(i18n.t("tools.proxy_err").format(domain=domain_name, err=err))
+                else:
+                    target_paused = bool(do_pause_proxy)
+                    for domain_name, z_id in target_zones:
+                        if not z_id:
+                            continue
+                        ok, err = cf_client.set_zone_paused(z_id, paused=target_paused)
+                        if ok:
+                            is_proxied_now = not target_paused
+                            lbl = i18n.t("tools.proxy_status_active") if is_proxied_now else i18n.t("tools.proxy_status_paused")
+                            msg_key = "tools.proxy_paused_ok" if target_paused else "tools.proxy_resumed_ok"
+                            st.markdown(
+                                f'<div style="display:flex;align-items:center;gap:10px;margin:4px 0;">'
+                                f'{cf_cloud_badge(is_proxied_now, lbl)} <span>{i18n.t(msg_key).format(domain=f"<strong>{domain_name}</strong>")}</span>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.error(i18n.t("tools.proxy_err").format(domain=domain_name, err=err))
+
+    # --- 3. TENANT DECOMMISSIONING & CASCADE REMOVAL ---
     st.markdown("---")
     with st.container(border=True):
         st.subheader(i18n.t("tools.decommission_title"))

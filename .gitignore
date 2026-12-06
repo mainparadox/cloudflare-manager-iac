@@ -33,6 +33,8 @@ sites/
 *.tfplan
 *.lock.hcl
 crash.log
+*.pem
+*.key
 
 # ==============================================================================
 # PYTHON RUNTIME & ENVIRONMENT / ОКРУЖЕНИЕ И БАЙТКОД PYTHON

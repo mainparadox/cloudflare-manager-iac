@@ -170,6 +170,50 @@ class CloudflareClient:
         except Exception as e:
             return False, str(e)
             
+    def get_zone_status(self, zone_id: str) -> Tuple[bool, Optional[bool], str]:
+        """
+        Reads live zone proxy/pause status directly from Cloudflare API v4.
+
+        :param zone_id: Unique Cloudflare Zone identifier.
+        :return: Tuple containing (success_flag, is_paused, error_message).
+        """
+        url = f"{self.BASE_URL}/zones/{zone_id}"
+        try:
+            response = requests.get(url, headers=self.headers, timeout=10)
+            data = response.json()
+            if response.status_code == 200 and data.get("success"):
+                is_paused = bool(data["result"].get("paused", False))
+                return True, is_paused, ""
+            errors = data.get("errors") or [{"message": "Unknown error"}]
+            return False, None, errors[0].get("message", "Failed to read zone status")
+        except Exception as e:
+            return False, None, str(e)
+
+    def set_zone_paused(self, zone_id: str, paused: bool) -> Tuple[bool, str]:
+        """
+        Toggles Cloudflare's 'Pause Cloudflare on Site' mode (instant DNS-Only bypass).
+
+        ARCHITECTURE:
+            Temporarily bypasses Cloudflare proxy, WAF, and Edge SSL for the entire zone
+            (@ apex, www, and all subdomains) without modifying Terraform state or
+            overwriting per-subdomain `proxied` preferences.
+
+        :param zone_id: Unique Cloudflare Zone identifier.
+        :param paused: True to disable proxy (DNS Only bypass), False to resume proxying.
+        :return: Tuple containing (success_flag, error_message).
+        """
+        url = f"{self.BASE_URL}/zones/{zone_id}"
+        payload = {"paused": bool(paused)}
+        try:
+            response = requests.patch(url, headers=self.headers, json=payload, timeout=15)
+            data = response.json()
+            if response.status_code == 200 and data.get("success"):
+                return True, ""
+            errors = data.get("errors") or [{"message": "Unknown error"}]
+            return False, errors[0].get("message", "Failed to update zone pause state")
+        except Exception as e:
+            return False, str(e)
+
     def delete_zone(self, zone_id: str) -> Tuple[bool, str]:
         """
         Deletes a DNS zone completely from the Cloudflare account.

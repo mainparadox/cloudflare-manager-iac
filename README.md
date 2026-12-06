@@ -91,8 +91,6 @@ The compiler manages three distinct representations for every domain:
 
 ```text
 cloudflare-iac-portal/
-├── config/
-│   └── config.example.yaml      # Sanitized bilingual schema template for public Git tracking
 ├── src/
 │   ├── api/
 │   │   └── cloudflare_client.py # Cloudflare REST API v4 client (pre-flight checks, zones, cache)
@@ -106,7 +104,7 @@ cloudflare-iac-portal/
 │       ├── template_engine.py   # Jinja2 HCL compiler & Domain Representation Matrix
 │       └── terraform_runner.py  # Self-healing process supervisor & line-buffering streaming sink
 ├── _templates/                  # Declarative Jinja2 HCL templates (.tf.j2)
-│   ├── dns_rules.tf.j2          # Authoritative apex (@) and www A-records
+│   ├── dns_rules.tf.j2          # Authoritative @, www, and custom subdomains (A / CNAME, proxied)
 │   ├── firewall_rulesets.tf.j2  # 5-rule WAF suite + Rate Limiting module
 │   ├── ip_access_rules.tf.j2    # Zero-quota IP Access allowlist rules
 │   ├── origin_ssl.tf.j2         # Automated 15-year Origin CA certificate & RSA-2048 keypair
@@ -118,8 +116,10 @@ cloudflare-iac-portal/
 ├── tf_plugin_cache/             # Shared global filesystem cache for downloaded provider binaries
 ├── sites/                       # Isolated tenant workspaces (ignored in Git tracking)
 ├── app.py                       # Pure ID-driven Streamlit control plane orchestrator
+├── cloudflare.svg               # Portal SVG logo and favicon
 ├── run_manager.bat              # One-click Windows startup script (UTF-8 console enabled)
-├── requirements.txt             # Pinned Python package dependencies
+├── config.example.yaml          # Sanitized bilingual schema template for public Git tracking
+├── requirements.txt             # Python package dependencies
 ├── .env.example                 # Environment variables blueprint
 └── LICENSE                      # MIT Open Source License
 ```
@@ -208,19 +208,22 @@ streamlit run app.py
 Access the application at `http://localhost:8501`. The control plane inspects the client's `Accept-Language` HTTP header and automatically loads English or Russian.
 
 ### Tab 1: Projects (Dashboard)
-* **Real-time Health Audits:** Displays operational cards with status badges (🟢 Active / 🔴 Inactive), CMS tags, real server IPs, and Zone IDs.
+* **Real-time Health Audits:** Displays operational cards with status badges (🟢 Active / 🔴 Inactive), CMS tags, **Cloudflare Orange/Grey SVG Cloud proxy pills**, real server IPs, and Zone IDs.
 * **Certificate Badges:** `[🔒 Origin CA (15 yrs)]` (active and pinned), `[🛡️ Custom SSL]` (override protected), `[⚪ No SSL Issued]` (pending first deployment).
-* **Topology Correlation:** Displays hierarchical mirror trees underneath their primary parent domains:
+* **Subdomains & Topology Correlation:** Displays custom subdomains with Orange/Grey SVG cloud badges and hierarchical mirror trees underneath their primary parent domains:
   `└── 🟢 ↪️ mirror.com (Redirect to example.com/promo)`
 
 ### Tab 2: Zone Settings & Bulk Fleet Synchronization
 * **Dedicated Task Filtering (`🔀 Redirects Only`):**
   * *Unchecked:* Displays primary web vitrines. Mass updates target security policies, WAF, and SSL certificates for main websites while skipping mirrors.
   * *Checked:* Displays redirect mirrors. Hides security forms and generates DNS A-records and Single Redirect rulesets in a single bulk sweep.
+* **Origin IP & Root Proxy Toggle:** Edit origin server IPv4 in-place and control Cloudflare proxying (`@` and `www`) with an Orange/Grey SVG cloud indicator (per-site or globally).
 * **Granular Policy Override:** Modifying a setting on a specific domain saves an override in `custom_settings`. Global fleet updates respect individual overrides unless explicitly cleared via the **Reset to Global Defaults** button.
 * **Reactive SSL Origin CA Management:** The SSL controls operate outside blocking forms (`st.form`). Checking **Force reissue** or toggling **Custom SSL** persists immediately and primes Terraform without intermediary clicks.
+* **Reactive Subdomains Management (Extra DNS Records):** Add, toggle proxy (Orange/Grey SVG cloud + native switch), or delete arbitrary `A` and `CNAME` subdomains (with automatic main-IP inheritance, Cyrillic Punycode encoding, and stable `sub_<slug>` Terraform resource IDs).
 
 ### Tab 3: Add Domain / Project Onboarding
+* **3 Onboarding Modes:** Register a **Main Site**, a **Mirror Domain (Redirect)**, or attach a **Subdomain** (`A` / `CNAME`) directly to an existing main site (plus optional comma-separated bulk subdomains when creating a new main site).
 * **Domain Normalization:** Translates Cyrillic domains (e.g., `домен.бел`) into ASCII Punycode automatically.
 * **CMS Architecture Profiling:** Generates tailored configurations for Joomla, WordPress, PrestaShop 1.6, PrestaShop 1.7/8.x, or Static HTML.
 * **Zero-Touch Provisioning:** Direct REST API calls register the zone on Cloudflare, fetch designated nameservers, configure the Single Source of Truth (`config.yaml`), and output nameservers for domain registrar configuration.
@@ -229,8 +232,10 @@ Access the application at `http://localhost:8501`. The control plane inspects th
 * **Zero-Quota IP Allowlists (IP Access Rules):** Whitelists office and administrator IP addresses without consuming the strict Free-tier limit of 5 WAF rules. Includes a single-click **Detect My Current IP** lookup utility.
 * **Full Expression Editor:** Provides fine-grained editing for all 5 security rules and rate-limiting thresholds with automated syntax validation and factory reset capabilities.
 
-### Tab 5: Admin Utilities (Edge Cache Eviction)
-* Executes instant cache invalidation (`Purge Everything`) across all worldwide Cloudflare Edge PoPs via direct REST API calls in `<500ms`, bypassing Terraform state execution.
+### Tab 5: Admin Utilities (Cache Purge, Proxy Pause & Cascade Decommissioning)
+* **Edge Cache Eviction (`Purge Everything`):** Instant worldwide cache invalidation via direct REST API calls in `<500ms`.
+* **Cloudflare Proxy Control (Pause / Resume API):** Instantly pauses or resumes Cloudflare proxying (`PATCH /zones/{id}`) for a single site or **all main sites at once** (bypassing proxy for `@`, `www`, and all subdomains without running Terraform or resetting per-subdomain proxy preferences), plus live status inspection with Orange/Grey SVG clouds.
+* **Cascade Tenant Decommissioning:** Safe teardown via `terraform destroy`, Cloudflare zone deletion via API, local directory cleanup, and optional cascade removal of dependent mirror domains.
 
 ---
 

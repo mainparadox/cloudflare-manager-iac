@@ -12,7 +12,7 @@
 resource "cloudflare_dns_record" "root_a" {
   content  = "{{ ip }}"
   name     = "@"
-  proxied  = true
+  proxied  = {{ 'true' if root_proxied is not defined or root_proxied else 'false' }}
   tags     = []
   ttl      = 1
   type     = "A"
@@ -23,9 +23,24 @@ resource "cloudflare_dns_record" "root_a" {
 resource "cloudflare_dns_record" "www_a" {
   content  = "{{ ip }}"
   name     = "www"
-  proxied  = true
+  proxied  = {{ 'true' if root_proxied is not defined or root_proxied else 'false' }}
   tags     = []
   ttl      = 1
   type     = "A"
   zone_id  = var.zone_id
 }
+{% if subdomains %}
+
+# Custom subdomain DNS records (managed per-site in config.yaml)
+{% for sub in subdomains %}
+resource "cloudflare_dns_record" "{{ sub.tf_id }}" {
+  content  = "{{ sub.resolved_content }}"
+  name     = "{{ sub.dns_name }}"
+  proxied  = {{ 'true' if sub.proxied else 'false' }}
+  tags     = []
+  ttl      = 1
+  type     = "{{ sub.type }}"
+  zone_id  = var.zone_id
+}
+{% endfor %}
+{% endif %}

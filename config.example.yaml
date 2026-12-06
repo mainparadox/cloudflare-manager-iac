@@ -7,6 +7,10 @@
 #      Любой сайт может точечно переопределить любой параметр в 'custom_settings'.
 # ==============================================================================
 global_defaults:
+  # [EN] Route @ and www DNS records through Cloudflare orange cloud proxy (true = Proxied, false = DNS Only)
+  # [RU] Проксирование @ и www через оранжевое облако Cloudflare (true = Прокси, false = DNS Only)
+  proxied: true
+
   # [EN] Force HTTP-to-HTTPS 301 redirection at Cloudflare edge PoPs
   # [RU] Принудительный 301-редирект с HTTP на HTTPS на серверах Cloudflare
   always_https: true
@@ -89,6 +93,22 @@ sites:
     # [EN] Cryptographic policy: true = automatically provision 15-year Cloudflare Origin CA
     # [RU] Криптография: true = автоматически выпустить и привязать 15-летний Origin CA SSL
     origin_ca: true
+
+    # [EN] Optional custom subdomains (A / CNAME) managed inside this zone alongside @ and www
+    # [RU] Дополнительные субдомены (A / CNAME) внутри этой зоны помимо базовых @ и www
+    subdomains:
+      - name: shop
+        type: A
+        content: ""            # [EN] Empty = inherit main site IP / [RU] Пусто = IP основного сайта
+        proxied: true
+      - name: crm
+        type: A
+        content: 203.0.113.45  # [EN] Dedicated server IP / [RU] Выделенный IP другого сервера
+        proxied: true
+      - name: docs
+        type: CNAME
+        content: docs.provider.example
+        proxied: false         # [EN] Grey cloud (DNS Only) / [RU] Серое облако (DNS Only)
 
 
   # ----------------------------------------------------------------------------
