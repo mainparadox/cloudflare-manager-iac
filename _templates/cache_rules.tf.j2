@@ -1,0 +1,23 @@
+# ==============================================================================
+# CACHE RULESET (BYPASS EDGE CACHE FOR JOOMLA API / AUTOMATED UPDATES)
+# ==============================================================================
+resource "cloudflare_ruleset" "cache_rules" {
+  zone_id     = var.zone_id
+  name        = "default"
+  description = "Cache rules for Joomla API bypass"
+  kind        = "zone"
+  phase       = "http_request_cache_settings"
+
+  rules = [
+    {
+      action      = "set_cache_settings"
+      expression  = "starts_with(http.request.uri.path, \"/api/\")"
+      description = "Joomla: Bypass Cache for /api/ (Automated Updates & Web Services)"
+      enabled     = true
+
+      action_parameters = {
+        cache = false
+      }
+    }
+  ]
+}

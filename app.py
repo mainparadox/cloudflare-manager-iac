@@ -1158,6 +1158,11 @@ elif active_tab == "waf":
 
     expr_label = i18n.t("waf.expression_label")
 
+    if cms == "joomla":
+        with st.expander(i18n.t("waf.joomla_tuf_title"), expanded=False):
+            st.markdown(i18n.t("waf.joomla_tuf_action"))
+            st.write(i18n.t("waf.joomla_tuf_desc"))
+
     with st.expander(i18n.t("waf.rule_1_title"), expanded=False):
         st.markdown(i18n.t("waf.rule_1_action"))
         st.write(i18n.t("waf.rule_1_desc"))
@@ -1255,7 +1260,7 @@ elif active_tab == "tools":
 
     st.title(i18n.t("tools.title"))
 
-    # --- 1. СБРОС КЭША (PURGE CACHE) ---
+    # --- 1. EDGE CACHE PURGE (REST API) ---
     with st.container(border=True):
         st.subheader(i18n.t("tools.purge_title"))
         st.caption(i18n.t("tools.purge_caption"))
@@ -1265,27 +1270,80 @@ elif active_tab == "tools":
         purge_targets = [PURGE_ALL_KEY] + main_sites_list
 
         def format_purge_target(x):
-            return i18n.t("tools.all_main_sites") if x == PURGE_ALL_KEY else x
+            if x == PURGE_ALL_KEY:
+                return i18n.t("tools.all_main_sites")
+            raw_subs = sites.get(x, {}).get("subdomains", [])
+            sub_names = [
+                (s if isinstance(s, str) else str(s.get("name", ""))).strip()
+                for s in raw_subs
+            ]
+            sub_names = [s for s in sub_names if s]
+            return f"{x} (+ {', '.join(sub_names)})" if sub_names else x
 
         selected_purge = st.selectbox(i18n.t("tools.select_purge_target"), purge_targets, format_func=format_purge_target)
 
-        if st.button(i18n.t("tools.purge_btn"), type="primary"):
+        purge_mode = "all"
+        purge_urls_raw = ""
+        if selected_purge != PURGE_ALL_KEY:
+            purge_mode = st.radio(
+                i18n.t("tools.purge_mode_label"),
+                options=["all", "urls"],
+                format_func=lambda m: i18n.t(f"tools.purge_mode_{m}"),
+                horizontal=True,
+                key="purge_mode_radio",
+            )
+            if purge_mode == "urls":
+                purge_urls_raw = st.text_area(
+                    i18n.t("tools.purge_urls_label"),
+                    placeholder=f"https://{selected_purge}/style.css\nhttps://sub.{selected_purge}/index.html",
+                    height=100,
+                    key="purge_urls_textarea",
+                )
+
+        purge_btn_label = i18n.t("tools.purge_urls_btn") if purge_mode == "urls" else i18n.t("tools.purge_btn")
+        if st.button(purge_btn_label, type="primary"):
             if not cf_client:
                 st.error(i18n.t("tools.no_token"))
+            elif purge_mode == "urls":
+                urls = [
+                    line.strip()
+                    for line in purge_urls_raw.splitlines()
+                    if line.strip().startswith(("http://", "https://"))
+                ]
+                if not urls:
+                    st.error(i18n.t("tools.purge_urls_err"))
+                else:
+                    z_id = sites[selected_purge].get("zone_id")
+                    ok, err = cf_client.purge_cache(z_id, purge_everything=False, files=urls)
+                    if ok:
+                        st.success(i18n.t("tools.purge_urls_success").format(domain=selected_purge, count=len(urls)))
+                        st.balloons()
+                    else:
+                        st.error(i18n.t("tools.purge_err").format(domain=selected_purge, err=err))
+                        if "auth" in err.lower():
+                            st.info(i18n.t("tools.purge_auth_hint"))
             else:
                 if selected_purge == PURGE_ALL_KEY:
                     zones_to_purge = [(k, v.get("zone_id")) for k, v in sites.items() if v.get("type") == "main"]
                 else:
                     zones_to_purge = [(selected_purge, sites[selected_purge].get("zone_id"))]
 
+                any_ok = False
+                any_auth_err = False
                 for domain_name, z_id in zones_to_purge:
                     if z_id:
                         ok, err = cf_client.purge_cache(z_id, purge_everything=True)
                         if ok:
+                            any_ok = True
                             st.success(i18n.t("tools.purge_success").format(domain=domain_name))
                         else:
+                            if "auth" in err.lower():
+                                any_auth_err = True
                             st.error(i18n.t("tools.purge_err").format(domain=domain_name, err=err))
-                st.balloons()
+                if any_auth_err:
+                    st.info(i18n.t("tools.purge_auth_hint"))
+                if any_ok:
+                    st.balloons()
 
     # --- 2. CLOUDFLARE PROXY PAUSE / RESUME (REST API) ---
     st.markdown("---")

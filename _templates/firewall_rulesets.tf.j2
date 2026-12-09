@@ -9,6 +9,77 @@ resource "cloudflare_ruleset" "custom_waf_rules" {
   phase       = "http_request_firewall_custom"
 
   rules = [
+    {% if cms == 'joomla' %}
+    # 1. JOOMLA TUF AUTO-UPDATE SKIP (Priority 1 - strictly before geo-block and challenges)
+    # Free-tier safe: skips remaining custom rules, rate limiting, managed rules, BIC, and Security Level.
+    # Note: Free-tier Bot Fight Mode runs outside Ruleset Engine and cannot be skipped via WAF rules.
+    {
+      action      = "skip"
+      expression  = "starts_with(http.request.uri.path, \"/api/index.php/v1/joomlaupdate/\")"
+      description = "Joomla: Skip WAF for Automated Updates (TUF)"
+      enabled     = true
+      action_parameters = {
+        ruleset  = "current"
+        phases   = ["http_ratelimit", "http_request_firewall_managed"]
+        products = ["bic", "securityLevel", "hot", "uaBlock"]
+      }
+    },
+
+    # 2. Adaptive Geo-IP Filter + High Threat Score (merged to stay within 5-rule Free Plan quota)
+    {
+      action      = "managed_challenge"
+      {% set threat_expr = custom_waf.rule_3 if (custom_waf and custom_waf.rule_3) else '(cf.threat_score gt 14)' %}
+      {% if custom_waf and custom_waf.rule_1 %}
+      {% set geo_expr = custom_waf.rule_1 %}
+      description = "Geo Filter (Custom) & Threat Score"
+      {% elif settings.geo_filter == 'by_only' %}
+      {% set geo_expr = '(ip.src.country ne "BY") and (not cf.client.bot)' %}
+      description = "Block Non-BY (Allow SEO) & High Threat Score"
+      {% elif settings.geo_filter == 'by_ru' %}
+      {% set geo_expr = '(not ip.src.country in {"BY" "RU"}) and (not cf.client.bot)' %}
+      description = "Block Non-BY/RU (Allow SEO) & High Threat Score"
+      {% else %}
+      {% set geo_expr = '(not ip.src.country in {"BY" "RU"}) and (ip.src.continent ne "EU") and (not cf.client.bot)' %}
+      description = "Block Non-BY/RU/EU (Allow SEO) & High Threat Score"
+      {% endif %}
+      expression  = {{ ('(' ~ geo_expr ~ ') or (' ~ threat_expr ~ ')') | tojson }}
+      enabled     = true
+    },
+
+    # 3. GLOBAL: Malicious Bots, Payload Injection & Backup Exposure Protection (Free-tier compliant)
+    {
+      action      = "block"
+      {% if custom_waf and custom_waf.rule_2 %}
+      expression  = {{ custom_waf.rule_2 | tojson }}
+      {% else %}
+      expression  = "(http.user_agent eq \"\") or (http.user_agent contains \"python\") or (http.user_agent contains \"wget/\") or (lower(http.request.uri.path) contains \"/etc/passwd\") or (lower(http.request.uri.query) contains \"union select\") or (lower(http.request.uri.query) contains \"<script>\") or (http.request.uri.path contains \"../\") or (http.request.uri.path contains \"/.env\") or (http.request.uri.path contains \"/.git\") or ( (lower(http.request.uri.path) contains \".sql\" or lower(http.request.uri.path) contains \".bak\" or lower(http.request.uri.path) contains \".log\" or lower(http.request.uri.path) contains \".tar\" or lower(http.request.uri.path) contains \".gz\" or lower(http.request.uri.path) contains \".zip\") and not (http.request.uri.path contains \"/administrator/\") and not (http.request.uri.path contains \"/wp-admin/\") and not (http.request.uri.query contains \"controller=Admin\") )"
+      {% endif %}
+      description = "Global: Block Bots, Hack Payloads & Backups"
+      enabled     = true
+    },
+
+    # 4 & 5. JOOMLA CORE & ADMIN GATEWAY PROTECTION
+    {
+      action      = "block"
+      {% if custom_waf and custom_waf.rule_4 %}
+      expression  = {{ custom_waf.rule_4 | tojson }}
+      {% else %}
+      expression  = "(http.request.uri.path contains \"/configuration.php\") or (http.request.uri.path contains \"htaccess.txt\") or ( (lower(http.request.uri.path) contains \"/images/\") and (lower(http.request.uri.path) contains \".php\") )"
+      {% endif %}
+      description = "Joomla: Block Config & PHP in Images"
+      enabled     = true
+    },
+    {
+      action      = "managed_challenge"
+      {% if custom_waf and custom_waf.rule_5 %}
+      expression  = {{ custom_waf.rule_5 | tojson }}
+      {% else %}
+      expression  = "(http.request.uri.path contains \"/administrator/\") and (http.request.method eq \"GET\")"
+      {% endif %}
+      description = "Joomla: Challenge Admin (GET only)"
+      enabled     = true
+    }
+    {% else %}
     # 1. Adaptive Geo-IP Filter (Configured dynamically via Zone Settings)
     {
       action      = "managed_challenge"
@@ -51,30 +122,6 @@ resource "cloudflare_ruleset" "custom_waf_rules" {
       description = "Challenge High Threat Score IPs"
       enabled     = true
     }
-
-    {% if cms == 'joomla' %}
-    # --- RULES 4 & 5: JOOMLA CORE & ADMIN GATEWAY PROTECTION ---
-    ,{
-      action      = "block"
-      {% if custom_waf and custom_waf.rule_4 %}
-      expression  = {{ custom_waf.rule_4 | tojson }}
-      {% else %}
-      expression  = "(http.request.uri.path contains \"/configuration.php\") or (http.request.uri.path contains \"htaccess.txt\") or ( (lower(http.request.uri.path) contains \"/images/\") and (lower(http.request.uri.path) contains \".php\") )"
-      {% endif %}
-      description = "Joomla: Block Config & PHP in Images"
-      enabled     = true
-    },
-    {
-      action      = "managed_challenge"
-      {% if custom_waf and custom_waf.rule_5 %}
-      expression  = {{ custom_waf.rule_5 | tojson }}
-      {% else %}
-      expression  = "(http.request.uri.path contains \"/administrator/\") and (http.request.method eq \"GET\")"
-      {% endif %}
-      description = "Joomla: Challenge Admin (GET only)"
-      enabled     = true
-    }
-    {% endif %}
 
     {% if cms == 'wordpress' %}
     # --- RULES 4 & 5: WORDPRESS CORE & ADMIN GATEWAY PROTECTION ---
@@ -146,6 +193,7 @@ resource "cloudflare_ruleset" "custom_waf_rules" {
       description = "PrestaShop 1.6: Challenge Admin (GET only)"
       enabled     = true
     }
+    {% endif %}
     {% endif %}
   ]
 }

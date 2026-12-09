@@ -256,6 +256,7 @@ class TerraformRunner:
                 "http_request_dynamic_redirect": "cloudflare_ruleset.domain_redirect",
                 "http_request_firewall_custom": "cloudflare_ruleset.custom_waf_rules",
                 "http_ratelimit": "cloudflare_ruleset.rate_limit_rules",
+                "http_request_cache_settings": "cloudflare_ruleset.cache_rules",
             }
 
             for rs in rulesets:

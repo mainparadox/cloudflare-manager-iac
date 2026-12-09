@@ -281,6 +281,10 @@ class TemplateEngine:
                 ("firewall_rulesets.tf.j2", "firewall_rulesets.tf"),
             ]
 
+            # Bypass edge caching on /api/* for Joomla Web Services & Automated Updates (TUF)
+            if str(site_data.get("cms", "")).lower() == "joomla":
+                templates.append(("cache_rules.tf.j2", "cache_rules.tf"))
+
             # Conditionally inject IP firewall access lists if whitelists are defined
             whitelist_ips = site_data.get("whitelist_ips", [])
             if whitelist_ips:

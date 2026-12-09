@@ -144,22 +144,40 @@ class CloudflareClient:
             pass
         return []
 
-    def purge_cache(self, zone_id: str, purge_everything: bool = True) -> Tuple[bool, str]:
+    def purge_cache(
+        self,
+        zone_id: str,
+        purge_everything: bool = True,
+        files: Optional[List[str]] = None,
+    ) -> Tuple[bool, str]:
         """
         Flushes Cloudflare Edge CDN caches for the target zone.
 
-        ARCHITECTURE:
-            Executing cache purges via direct REST calls rather than Terraform state
-            preserves IaD idempotency; cache purges are ephemeral operational triggers,
-            not persistent state declarations.
+        Supports both full-zone eviction (`purge_everything: true`, covering apex, www,
+        and all subdomains) and Free-tier selective URL eviction (`files`, batched by 30).
 
         :param zone_id: Unique Cloudflare Zone identifier.
         :param purge_everything: Invalidate all cached assets across all edge PoPs.
+        :param files: Optional list of exact URLs to evict without clearing the whole zone.
         :return: Tuple containing (success_flag, error_message).
         """
         url = f"{self.BASE_URL}/zones/{zone_id}/purge_cache"
-        payload = {"purge_everything": purge_everything}
         try:
+            if files:
+                cleaned_urls = [u.strip() for u in files if u and u.strip()]
+                if not cleaned_urls:
+                    return False, "No valid URLs provided"
+                # Cloudflare API caps single-request URL purges at 30 items
+                for i in range(0, len(cleaned_urls), 30):
+                    batch = cleaned_urls[i : i + 30]
+                    response = requests.post(url, headers=self.headers, json={"files": batch}, timeout=15)
+                    data = response.json()
+                    if not data.get("success"):
+                        errors = data.get("errors") or [{}]
+                        return False, errors[0].get("message", "API Error")
+                return True, ""
+
+            payload = {"purge_everything": purge_everything}
             response = requests.post(url, headers=self.headers, json=payload, timeout=15)
             data = response.json()
             if data.get("success"):

@@ -104,6 +104,7 @@ cloudflare-iac-portal/
 │       ├── template_engine.py   # Jinja2 HCL compiler & Domain Representation Matrix
 │       └── terraform_runner.py  # Self-healing process supervisor & line-buffering streaming sink
 ├── _templates/                  # Declarative Jinja2 HCL templates (.tf.j2)
+│   ├── cache_rules.tf.j2        # Edge Bypass Cache rule for Joomla /api/* (TUF Automated Updates)
 │   ├── dns_rules.tf.j2          # Authoritative @, www, and custom subdomains (A / CNAME, proxied)
 │   ├── firewall_rulesets.tf.j2  # 5-rule WAF suite + Rate Limiting module
 │   ├── ip_access_rules.tf.j2    # Zero-quota IP Access allowlist rules
@@ -167,13 +168,13 @@ To grant the orchestrator authority to manage zones, WAF rules, and certificates
 1. Navigate to: [Cloudflare API Tokens Dashboard](https://dash.cloudflare.com/profile/api-tokens) (**My Profile ➔ API Tokens ➔ Create Token**).
 2. Select **Custom token ➔ Get started**.
 3. Set **Token name** (e.g., `IaC Management Portal`).
-4. In the **Permissions** matrix, configure all 10 mandatory rules:
+4. In the **Permissions** matrix, configure all 12 mandatory rules:
 
 | Category (Scope) | Target Context | Access Level | Architectural Justification |
 | :--- | :--- | :--- | :--- |
 | **Account** | `Account Settings` | **Read** | 🚨 **MANDATORY:** Resolves Account ID dynamically via REST API for zone provisioning. |
-| **Zone** | `Zone` | **Edit** | Authorizes DNS zone discovery and new tenant onboarding. |
-| **Zone** | `DNS` | **Edit** | Provisions authoritative A-records (`@` and `www`). |
+| **Zone** | `Zone` | **Edit** | Authorizes DNS zone discovery, new tenant onboarding, and zone proxy pause/resume. |
+| **Zone** | `DNS` | **Edit** | Provisions authoritative DNS records (`@`, `www`, and custom `A`/`CNAME` subdomains). |
 | **Zone** | `DNS Settings` | **Edit** | Manages zone-level resolver and DNSSEC parameters. |
 | **Zone** | `Zone Settings` | **Edit** | Enforces TLS 1.3, Always HTTPS, Security Level, and BIC toggles. |
 | **Zone** | `Zone WAF` | **Edit** | 🚨 **MANDATORY:** Accesses Rulesets API v5. Prevents HTTP 403 on custom firewall deployment. |
@@ -181,6 +182,8 @@ To grant the orchestrator authority to manage zones, WAF rules, and certificates
 | **Zone** | `Single Redirect` | **Edit** | Provisions dynamic 301 URI forwarding rulesets for mirror domains. |
 | **Zone** | `Firewall Services` | **Edit** | Configures zone-level HTTP Rate Limiting rules against bruteforce attacks. |
 | **Zone** | `Page Rules` | **Edit** | Grants legacy page rule management compatibility. |
+| **Zone** | `Cache Purge` | **Purge** | 🚨 **MANDATORY FOR CACHE PURGE:** Enables instant `Purge Everything` and selective `Purge by URL` via REST API. |
+| **Zone** | `Cache Rules` | **Edit** | 🚨 **MANDATORY FOR JOOMLA 5.4/6.x:** Manages edge `Bypass Cache` rules on `/api/` for Automated Updates (TUF). |
 
 5. Under **Account Resources**, select: `Include | All accounts`.
 6. Under **Zone Resources**, select: `Include | All zones`.
@@ -233,7 +236,7 @@ Access the application at `http://localhost:8501`. The control plane inspects th
 * **Full Expression Editor:** Provides fine-grained editing for all 5 security rules and rate-limiting thresholds with automated syntax validation and factory reset capabilities.
 
 ### Tab 5: Admin Utilities (Cache Purge, Proxy Pause & Cascade Decommissioning)
-* **Edge Cache Eviction (`Purge Everything`):** Instant worldwide cache invalidation via direct REST API calls in `<500ms`.
+* **Edge Cache Eviction (`Purge Everything` & `Purge by URL`):** Instant worldwide cache invalidation via direct REST API calls in `<500ms` (requires `Zone | Cache Purge | Purge`). Supports full-zone eviction (`@`, `www`, and all subdomains) as well as Free-Plan selective URL purging.
 * **Cloudflare Proxy Control (Pause / Resume API):** Instantly pauses or resumes Cloudflare proxying (`PATCH /zones/{id}`) for a single site or **all main sites at once** (bypassing proxy for `@`, `www`, and all subdomains without running Terraform or resetting per-subdomain proxy preferences), plus live status inspection with Orange/Grey SVG clouds.
 * **Cascade Tenant Decommissioning:** Safe teardown via `terraform destroy`, Cloudflare zone deletion via API, local directory cleanup, and optional cascade removal of dependent mirror domains.
 
@@ -283,6 +286,11 @@ Our Jinja2 template (`_templates/firewall_rulesets.tf.j2`) optimizes protection 
 [RULE 5: Admin Gateway]  ──► Managed Challenge on administrative URIs (/administrator/, /wp-admin/)
 [RATE LIMITING MODULE]   ──► Block on sliding window exceeding 100 requests per 10 seconds
 ```
+
+> [!TIP]
+> **Joomla 5.4 / 6.x Automated Updates (TUF) Compatibility:**
+> For the `joomla` profile, Rule #1 is promoted to a high-priority **`Skip`** rule on `starts_with(http.request.uri.path, "/api/index.php/v1/joomlaupdate/")` (bypassing remaining custom rules, rate limiting, managed rules, BIC, and Security Level), while Geo-Filter and Threat Score > 14 are merged into Rule #2 to stay strictly within Cloudflare Free Plan's 5-rule cap. In parallel, `_templates/cache_rules.tf.j2` enforces **`Bypass Cache`** for `/api/`.
+> *Free Plan Note:* Basic **Bot Fight Mode** runs outside the Ruleset Engine and cannot be skipped via WAF rules (`http_request_sbfm` requires Pro+). If Bot Fight Mode intercepts `autoupdate.joomla.org`, disable it on the zone or whitelist the updater IP via `whitelist_ips`.
 
 ---
 
