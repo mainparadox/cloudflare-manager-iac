@@ -22,6 +22,11 @@ dashboard:
   zone_label: "Zone ID:"
   folder_label: "Folder:"
   subdomains_label: "Subdomains:"
+  ns_label: "NS:"
+  sync_ns_btn: "🔄 Sync Missing NS"
+  sync_ns_done: "✅ Nameservers updated for {count} domain(s)."
+  sync_ns_uptodate: "✅ All domains already have saved nameservers."
+  sync_ns_err: "⚠️ Failed to fetch NS for {domain}: {err}"
 
 zone_settings:
   title: "⚙️ Zone Configuration"
@@ -94,6 +99,16 @@ ssl_block:
   not_issued_info: "ℹ️ Certificate is not yet generated. It will be automatically issued on next Terraform apply."
   mass_issue_info: "💡 Certificates will be requested for all eligible main sites during next apply."
 
+ns_block:
+  title: "🧭 Cloudflare Nameservers (for Domain Registrar)"
+  caption: "Copy both nameservers and configure them in your domain registrar control panel."
+  empty_info: "Nameservers are not cached locally yet. Click below to fetch them from the Cloudflare API."
+  fetch_btn: "🔄 Fetch Nameservers from Cloudflare"
+  refresh_btn: "🔄 Refresh NS from Cloudflare"
+  fetched_ok: "✅ Nameservers for {domain} fetched and saved!"
+  fetch_err: "❌ Failed to fetch nameservers: {err}"
+  no_zone_err: "Zone ID is missing or CLOUDFLARE_API_TOKEN is not configured."
+
 subdomains:
   title: "🌐 Subdomains (Extra DNS Records)"
   caption: "Base `@` and `www` records are managed automatically. Add any custom subdomains (`shop`, `lk`, `api`, etc.) here — they will be provisioned on the next Terraform apply."
@@ -159,6 +174,11 @@ add_domain:
   manual_zone_input: "Enter Cloudflare Zone ID:"
   submit_btn: "💾 Register Domain in Database"
   err_empty_fields: "Domain name and Server IP are required!"
+  err_invalid_ip: "Please enter a valid IPv4 server address (e.g. 198.51.100.10)!"
+  err_no_target_site: "Please select a target main site for the redirect!"
+  quick_deploy_title: "🚀 Instant Terraform Deploy: `{domain}`"
+  quick_deploy_caption: "Run Terraform right here to immediately provision DNS records, rules, and SSL without switching tabs."
+  quick_deploy_btn: "🚀 Apply Terraform Now for {domain}"
   err_domain_exists: "Domain {domain} already exists in database!"
   err_manual_zone_empty: "Manual mode selected, but Zone ID was empty!"
   err_no_token: "Cloudflare API token not configured in .env!"

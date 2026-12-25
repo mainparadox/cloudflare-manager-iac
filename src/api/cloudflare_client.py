@@ -207,6 +207,25 @@ class CloudflareClient:
         except Exception as e:
             return False, None, str(e)
 
+    def get_zone_nameservers(self, zone_id: str) -> Tuple[bool, List[str], str]:
+        """
+        Fetches assigned Cloudflare authoritative nameservers for the specified zone.
+
+        :param zone_id: Unique Cloudflare Zone identifier.
+        :return: Tuple containing (success_flag, nameserver_list, error_message).
+        """
+        url = f"{self.BASE_URL}/zones/{zone_id}"
+        try:
+            response = requests.get(url, headers=self.headers, timeout=10)
+            data = response.json()
+            if response.status_code == 200 and data.get("success"):
+                name_servers = data["result"].get("name_servers", [])
+                return True, list(name_servers), ""
+            errors = data.get("errors") or [{"message": "Unknown error"}]
+            return False, [], errors[0].get("message", "Failed to read zone nameservers")
+        except Exception as e:
+            return False, [], str(e)
+
     def set_zone_paused(self, zone_id: str, paused: bool) -> Tuple[bool, str]:
         """
         Toggles Cloudflare's 'Pause Cloudflare on Site' mode (instant DNS-Only bypass).

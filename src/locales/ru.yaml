@@ -22,6 +22,11 @@ dashboard:
   zone_label: "Zone ID:"
   folder_label: "Папка:"
   subdomains_label: "Субдомены:"
+  ns_label: "NS:"
+  sync_ns_btn: "🔄 Загрузить NS для всех"
+  sync_ns_done: "✅ NS-серверы обновлены для {count} доменов."
+  sync_ns_uptodate: "✅ У всех доменов NS-серверы уже сохранены."
+  sync_ns_err: "⚠️ Ошибка загрузки NS для {domain}: {err}"
 
 zone_settings:
   title: "⚙️ Управление настройками зоны"
@@ -90,6 +95,16 @@ ssl_block:
   not_issued_info: "ℹ️ Сертификат еще не выпущен. Он сгенерируется автоматически при следующем нажатии запуска Terraform."
   mass_issue_info: "💡 При запуске Terraform сертификаты будут сгенерированы для всех основных сайтов."
 
+ns_block:
+  title: "🧭 NS-серверы Cloudflare (для регистратора домена)"
+  caption: "Скопируйте оба NS-сервера и пропишите их в панели управления регистратора домена."
+  empty_info: "NS-серверы ещё не сохранены в локальной базе. Нажмите кнопку ниже, чтобы загрузить их из Cloudflare API."
+  fetch_btn: "🔄 Загрузить NS-серверы из Cloudflare"
+  refresh_btn: "🔄 Обновить NS из Cloudflare"
+  fetched_ok: "✅ NS-серверы для {domain} загружены и сохранены в базу!"
+  fetch_err: "❌ Не удалось загрузить NS-серверы: {err}"
+  no_zone_err: "Не указан Zone ID или отсутствует CLOUDFLARE_API_TOKEN."
+
 subdomains:
   title: "🌐 Субдомены (дополнительные DNS-записи)"
   caption: "Базовые записи `@` и `www` создаются автоматически. Здесь можно добавить любые субдомены (`shop`, `lk`, `api` и т.д.) — они применятся при следующем запуске Terraform."
@@ -155,6 +170,11 @@ add_domain:
   manual_zone_input: "Введите Zone ID:"
   submit_btn: "💾 Добавить проект в базу"
   err_empty_fields: "Имя домена и IP-адрес обязательны!"
+  err_invalid_ip: "Введите корректный IPv4-адрес сервера (например: 198.51.100.10)!"
+  err_no_target_site: "Выберите целевой основной сайт для редиректа!"
+  quick_deploy_title: "🚀 Быстрый деплой Terraform: `{domain}`"
+  quick_deploy_caption: "Запустите Terraform прямо здесь, чтобы сразу создать DNS-записи, правила и SSL без перехода на другую вкладку."
+  quick_deploy_btn: "🚀 Сразу применить Terraform для {domain}"
   err_domain_exists: "Домен {domain} уже существует в базе!"
   err_manual_zone_empty: "Вы выбрали ручной ввод, но не указали Zone ID!"
   err_no_token: "Токен Cloudflare не найден в .env!"

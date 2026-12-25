@@ -72,6 +72,12 @@ sites:
     # [RU] Идентификатор зоны в Cloudflare (32-значный hex-ключ из панели управления)
     zone_id: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d
 
+    # [EN] Assigned Cloudflare authoritative nameservers (persisted for registrar setup)
+    # [RU] Выданные Cloudflare NS-серверы (сохраняются в базе для настройки у регистратора)
+    name_servers:
+      - alice.ns.cloudflare.com
+      - bob.ns.cloudflare.com
+
     # [EN] ASCII/Punycode representation (RFC 3492) utilized by Cloudflare DNS and APIs
     # [RU] Punycode-представление домена для DNS-записей и вызовов Cloudflare API
     domain_puny: example.com
@@ -171,6 +177,9 @@ sites:
     ip: 198.51.100.10
     zone_id: 4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a
     domain_puny: mirror.example.com
+    name_servers:
+      - alice.ns.cloudflare.com
+      - bob.ns.cloudflare.com
 
     # [EN] Target destination hostname routed via Cloudflare Anycast edge Single Redirect
     # [RU] Целевой домен, на который Cloudflare мгновенно перенаправляет весь трафик

@@ -13,6 +13,7 @@ SEPARATION OF CONCERNS:
       and trigger idempotent, scoped Terraform runs with isolated blast radiuses.
 """
 
+import ipaddress
 import os
 from pathlib import Path
 import requests
@@ -211,6 +212,57 @@ def check_hashicorp_access():
         return False
 
 
+HASHICORP_MIRRORS = {
+    "Selectel (Default)": "https://tf-proxy.selectel.ru/mirror/v1/",
+    "TF.org.ru": "https://nm.tf.org.ru/",
+    "NationalCDN": "https://registry.nationalcdn.ru/",
+    "Yandex Cloud": "https://terraform-mirror.yandexcloud.net/",
+    "Comcloud": "https://registry.comcloud.xyz/",
+}
+
+
+def is_valid_ipv4(value: str) -> bool:
+    """Validates strict IPv4 address syntax before persisting or calling Cloudflare APIs."""
+    try:
+        ipaddress.IPv4Address((value or "").strip())
+        return True
+    except Exception:
+        return False
+
+
+def build_tf_env_with_mirror() -> dict:
+    """
+    Writes or clears local terraform.rc based on network mirror state and returns
+    the isolated Terraform process environment across all portal tabs.
+    """
+    use_mirror = st.session_state.get("mirror_checkbox_key")
+    if use_mirror is None:
+        use_mirror = not check_hashicorp_access()
+        st.session_state.mirror_checkbox_key = use_mirror
+
+    mirror_name = st.session_state.get("mirror_selectbox_key", "Selectel (Default)")
+    selected_mirror = HASHICORP_MIRRORS.get(mirror_name, HASHICORP_MIRRORS["Selectel (Default)"])
+
+    cli_config_path = BASE_DIR / "terraform.rc"
+    if use_mirror and selected_mirror:
+        rc_content = f"""provider_installation {{
+  network_mirror {{
+    url = "{selected_mirror}"
+    include = ["registry.terraform.io/*/*"]
+  }}
+  direct {{
+    exclude = ["registry.terraform.io/*/*"]
+  }}
+}}"""
+        with open(cli_config_path, "w", encoding="utf-8") as f:
+            f.write(rc_content)
+    else:
+        if cli_config_path.exists():
+            cli_config_path.unlink()
+
+    return tf_runner.build_env(api_token, use_mirror=use_mirror, cli_config_path=cli_config_path)
+
+
 # State initialization: Ensure single source of truth is loaded in session state
 if "config" not in st.session_state:
     st.session_state.config = config_mgr.load_config()
@@ -258,7 +310,34 @@ active_tab = st.sidebar.radio(
 # 1. TAB: DASHBOARD
 # ==============================================================================
 if active_tab == "dashboard":
-    st.header(i18n.t("dashboard.title"))
+    hdr_col, sync_col = st.columns([4, 1.3])
+    with hdr_col:
+        st.header(i18n.t("dashboard.title"))
+    with sync_col:
+        st.write("")
+        missing_ns_sites = [
+            (k, v.get("zone_id"))
+            for k, v in sites.items()
+            if v.get("zone_id") and not v.get("name_servers")
+        ]
+        if cf_client and missing_ns_sites:
+            if st.button(i18n.t("dashboard.sync_ns_btn"), use_container_width=True):
+                updated_cnt = 0
+                with st.spinner("Syncing nameservers from Cloudflare API..."):
+                    for d_name, z_id in missing_ns_sites:
+                        ok, ns_list, err = cf_client.get_zone_nameservers(z_id)
+                        if ok and ns_list:
+                            st.session_state.config["sites"][d_name]["name_servers"] = ns_list
+                            updated_cnt += 1
+                        elif not ok:
+                            st.warning(i18n.t("dashboard.sync_ns_err").format(domain=d_name, err=err))
+                if updated_cnt > 0:
+                    config_mgr.save_config(st.session_state.config)
+                    st.success(i18n.t("dashboard.sync_ns_done").format(count=updated_cnt))
+                    st.rerun()
+                else:
+                    st.info(i18n.t("dashboard.sync_ns_uptodate"))
+
     main_sites = {k: v for k, v in sites.items() if v.get("type") == "main"}
 
     # Render primary infrastructure cards with hierarchical topology visualization
@@ -297,7 +376,17 @@ if active_tab == "dashboard":
             ip_lbl = i18n.t("dashboard.ip_label")
             zone_lbl = i18n.t("dashboard.zone_label")
             folder_lbl = i18n.t("dashboard.folder_label")
-            st.caption(f"**{ip_lbl}** `{main_data.get('ip')}` | **{zone_lbl}** `{main_data.get('zone_id')}` | **{folder_lbl}** `{folder_name}`")
+            caption_parts = [
+                f"**{ip_lbl}** `{main_data.get('ip')}`",
+                f"**{zone_lbl}** `{main_data.get('zone_id')}`",
+                f"**{folder_lbl}** `{folder_name}`",
+            ]
+            main_ns = main_data.get("name_servers", [])
+            if main_ns:
+                ns_lbl = i18n.t("dashboard.ns_label")
+                ns_formatted = ", ".join(f"`{ns}`" for ns in main_ns)
+                caption_parts.append(f"**{ns_lbl}** {ns_formatted}")
+            st.caption(" | ".join(caption_parts))
 
             # Custom subdomains summary badges with orange/grey SVG clouds
             site_subs = main_data.get("subdomains", [])
@@ -333,7 +422,12 @@ if active_tab == "dashboard":
                     m_status = "🟢" if m_data.get("active") else "🔴"
                     t_path = m_data.get("target_path", "")
                     redir_text = i18n.t("dashboard.redirect_to")
-                    st.markdown(f"&nbsp;&nbsp;&nbsp;&nbsp; └── {m_status} ↪️ **{m_domain}** ({redir_text} **{main_domain}{t_path}**)")
+                    m_ns = m_data.get("name_servers", [])
+                    ns_suffix = ""
+                    if m_ns:
+                        ns_lbl = i18n.t("dashboard.ns_label")
+                        ns_suffix = f" &nbsp;|&nbsp; 🧭 **{ns_lbl}** " + ", ".join(f"`{ns}`" for ns in m_ns)
+                    st.markdown(f"&nbsp;&nbsp;&nbsp;&nbsp; └── {m_status} ↪️ **{m_domain}** ({redir_text} **{main_domain}{t_path}**){ns_suffix}")
 
 
 # ==============================================================================
@@ -409,6 +503,9 @@ elif active_tab == "zone_settings":
                     st.session_state.config["sites"][target]["custom_settings"] = {}
                     config_mgr.save_config(st.session_state.config)
                     st.rerun()
+
+    # Default to False so redirect targets do not raise NameError during Terraform execution
+    force_reissue_ssl = False
 
     if site_type == "main":
         # Form encapsulation batches inputs, preventing expensive intermediate reruns
@@ -521,6 +618,9 @@ elif active_tab == "zone_settings":
         if submitted:
             if not is_global and not new_ip:
                 st.error(i18n.t("zone_settings.err_empty_ip"))
+                st.stop()
+            if not is_global and not is_valid_ipv4(new_ip):
+                st.error(i18n.t("add_domain.err_invalid_ip"))
                 st.stop()
             new_settings = {
                 "proxied": root_proxied,
@@ -696,6 +796,8 @@ elif active_tab == "zone_settings":
                             st.error(i18n.t("add_domain.err_subdomain_exists").format(sub=cleaned_sub, domain=target))
                         elif inline_sub_type == "CNAME" and not cleaned_content:
                             st.error(i18n.t("add_domain.err_cname_empty"))
+                        elif inline_sub_type == "A" and cleaned_content and not is_valid_ipv4(cleaned_content):
+                            st.error(i18n.t("add_domain.err_invalid_ip"))
                         else:
                             new_sub_entry = {
                                 "name": cleaned_sub,
@@ -721,6 +823,35 @@ elif active_tab == "zone_settings":
             t_path = site_data.get("target_path", "")
             st.info(i18n.t("zone_settings.redirect_single_info").format(domain=target, target=t_main, path=t_path))
 
+    # PERSISTENT NAMESERVERS PANEL (AVAILABLE FOR BOTH MAIN SITES AND REDIRECTS)
+    if not is_global:
+        site_ns = list(site_data.get("name_servers", []))
+        with st.expander(i18n.t("ns_block.title"), expanded=(site_type == "redirect" or not site_ns)):
+            st.caption(i18n.t("ns_block.caption"))
+            if site_ns:
+                ns_cols = st.columns(min(len(site_ns), 2) or 1)
+                for idx, ns_host in enumerate(site_ns):
+                    with ns_cols[idx % len(ns_cols)]:
+                        st.code(ns_host, language="text")
+                ns_btn_label = i18n.t("ns_block.refresh_btn")
+            else:
+                st.info(i18n.t("ns_block.empty_info"))
+                ns_btn_label = i18n.t("ns_block.fetch_btn")
+
+            if st.button(ns_btn_label, key=f"fetch_ns_{target}"):
+                z_id = site_data.get("zone_id", "")
+                if not cf_client or not z_id:
+                    st.error(i18n.t("ns_block.no_zone_err"))
+                else:
+                    ok, fetched_ns, err = cf_client.get_zone_nameservers(z_id)
+                    if ok and fetched_ns:
+                        st.session_state.config["sites"][target]["name_servers"] = fetched_ns
+                        config_mgr.save_config(st.session_state.config)
+                        st.success(i18n.t("ns_block.fetched_ok").format(domain=target))
+                        st.rerun()
+                    else:
+                        st.error(i18n.t("ns_block.fetch_err").format(err=err or "Empty response"))
+
     # TERRAFORM RUNNER EXECUTION ORCHESTRATOR
     st.markdown("---")
     st.subheader(i18n.t("zone_settings.apply_title"))
@@ -741,18 +872,11 @@ elif active_tab == "zone_settings":
 
         selected_mirror = None
         if use_mirror:
-            mirrors = {
-                "Selectel (Default)": "https://tf-proxy.selectel.ru/mirror/v1/",
-                "TF.org.ru": "https://nm.tf.org.ru/",
-                "NationalCDN": "https://registry.nationalcdn.ru/",
-                "Yandex Cloud": "https://terraform-mirror.yandexcloud.net/",
-                "Comcloud": "https://registry.comcloud.xyz/",
-            }
             if "mirror_selectbox_key" not in st.session_state:
                 st.session_state.mirror_selectbox_key = "Selectel (Default)"
 
-            mirror_name = st.selectbox(i18n.t("network.select_mirror"), options=list(mirrors.keys()), key="mirror_selectbox_key")
-            selected_mirror = mirrors[mirror_name]
+            mirror_name = st.selectbox(i18n.t("network.select_mirror"), options=list(HASHICORP_MIRRORS.keys()), key="mirror_selectbox_key")
+            selected_mirror = HASHICORP_MIRRORS[mirror_name]
         else:
             st.info(i18n.t("network.direct_download"))
 
@@ -774,27 +898,8 @@ elif active_tab == "zone_settings":
         else:
             targets_to_apply = {target: site_data}.items()
 
-        # ARCHITECTURE: Dynamic CLI configuration (`terraform.rc`) injection.
-        # Forces provider installations through selected network mirror without mutating system configs.
-        cli_config_path = BASE_DIR / "terraform.rc"
-        if use_mirror and selected_mirror:
-            rc_content = f"""provider_installation {{
-  network_mirror {{
-    url = "{selected_mirror}"
-    include = ["registry.terraform.io/*/*"]
-  }}
-  direct {{
-    exclude = ["registry.terraform.io/*/*"]
-  }}
-}}"""
-            with open(cli_config_path, "w", encoding="utf-8") as f:
-                f.write(rc_content)
-        else:
-            if cli_config_path.exists():
-                cli_config_path.unlink()
-
-        # Build isolated process environment with centralized provider cache
-        tf_env = tf_runner.build_env(api_token, use_mirror=use_mirror, cli_config_path=cli_config_path)
+        # Build isolated process environment with centralized provider cache and active mirror config
+        tf_env = build_tf_env_with_mirror()
 
         with st.spinner("Checking Terraform plugins..."):
             template_engine.ensure_shared_terraform(tf_runner, tf_env)
@@ -912,7 +1017,21 @@ elif active_tab == "add_domain":
                     with col_r2:
                         target_path = st.text_input(i18n.t("add_domain.target_path_label")).strip()
 
-            server_ip = st.text_input(i18n.t("add_domain.server_ip_label")).strip()
+            if not is_main and target_site:
+                # Pre-fill origin IP from target main site so redirects cannot accidentally miss an IP
+                default_redir_ip = sites.get(target_site, {}).get("ip", "")
+                server_ip = st.text_input(
+                    i18n.t("add_domain.server_ip_label"),
+                    value=default_redir_ip,
+                    placeholder="198.51.100.10",
+                    key=f"add_redirect_ip_{target_site}",
+                ).strip()
+            else:
+                server_ip = st.text_input(
+                    i18n.t("add_domain.server_ip_label"),
+                    placeholder="198.51.100.10",
+                    key="add_main_ip",
+                ).strip()
 
             bulk_subdomains_input = ""
             has_custom_ssl_choice = False
@@ -965,6 +1084,8 @@ elif active_tab == "add_domain":
             st.error(i18n.t("add_domain.err_subdomain_exists").format(sub=cleaned_sub, domain=parent_site))
         elif sub_rec_type == "CNAME" and not sub_content_input:
             st.error(i18n.t("add_domain.err_cname_empty"))
+        elif sub_rec_type == "A" and sub_content_input and not is_valid_ipv4(sub_content_input):
+            st.error(i18n.t("add_domain.err_invalid_ip"))
         else:
             normalized_list = [
                 {"name": s, "type": "A", "content": "", "proxied": True} if isinstance(s, str) else dict(s)
@@ -981,14 +1102,18 @@ elif active_tab == "add_domain":
             st.session_state.config["sites"][parent_site]["subdomains"] = normalized_list
             config_mgr.save_config(st.session_state.config)
 
-            st.balloons()
             fqdn = f"{cleaned_sub}.{parent_site}"
+            st.session_state["last_added_target"] = parent_site
+            st.balloons()
             st.success(i18n.t("add_domain.success_subdomain_added").format(fqdn=fqdn, parent=parent_site))
-            st.warning(i18n.t("add_domain.subdomain_next_step").format(parent=parent_site))
 
     if submit_domain:
         if not domain_input or not server_ip:
             st.error(i18n.t("add_domain.err_empty_fields"))
+        elif not is_valid_ipv4(server_ip):
+            st.error(i18n.t("add_domain.err_invalid_ip"))
+        elif not is_main and not target_site:
+            st.error(i18n.t("add_domain.err_no_target_site"))
         elif domain_input in sites:
             st.error(i18n.t("add_domain.err_domain_exists").format(domain=domain_input))
         else:
@@ -1008,6 +1133,11 @@ elif active_tab == "add_domain":
                     success_creation = False
                 else:
                     zone_id = manual_zone_id
+                    # Auto-fetch assigned Cloudflare nameservers when API token is available
+                    if cf_client:
+                        ok_ns, fetched_ns, _ = cf_client.get_zone_nameservers(zone_id)
+                        if ok_ns and fetched_ns:
+                            ns_list_for_ui = fetched_ns
             else:
                 with st.spinner("Provisioning zone via Cloudflare API..."):
                     if not cf_client:
@@ -1037,6 +1167,8 @@ elif active_tab == "add_domain":
                     "zone_id": zone_id,
                     "domain_puny": domain_puny,
                 }
+                if ns_list_for_ui:
+                    new_site_data["name_servers"] = ns_list_for_ui
 
                 if is_main:
                     new_site_data["cms"] = cms_type
@@ -1065,16 +1197,62 @@ elif active_tab == "add_domain":
                 # Atomic persistence to single source of truth (SSOT)
                 st.session_state.config["sites"][domain_input] = new_site_data
                 config_mgr.save_config(st.session_state.config)
+                st.session_state["last_added_target"] = domain_input
 
                 st.balloons()
                 st.success(i18n.t("add_domain.success_domain_added").format(domain=domain_input))
 
-                if ns_list_for_ui:
-                    st.info(i18n.t("add_domain.ns_notice"))
-                    st.code(ns_list_for_ui[0], language="text")
-                    st.code(ns_list_for_ui[1], language="text")
+    # INSTANT TERRAFORM DEPLOY & PERSISTENT NS PANEL FOR JUST-ADDED DOMAIN/SUBDOMAIN
+    last_added = st.session_state.get("last_added_target")
+    if last_added and last_added in st.session_state.config.get("sites", {}):
+        last_data = st.session_state.config["sites"][last_added]
+        st.markdown("---")
+        with st.container(border=True):
+            st.subheader(i18n.t("add_domain.quick_deploy_title").format(domain=last_added))
+            st.caption(i18n.t("add_domain.quick_deploy_caption"))
 
-                st.warning(i18n.t("add_domain.next_step_notice"))
+            last_ns = last_data.get("name_servers", [])
+            if last_ns:
+                st.info(i18n.t("add_domain.ns_notice"))
+                ns_cols = st.columns(min(len(last_ns), 2) or 1)
+                for idx, ns_host in enumerate(last_ns):
+                    with ns_cols[idx % len(ns_cols)]:
+                        st.code(ns_host, language="text")
+
+            if st.button(
+                i18n.t("add_domain.quick_deploy_btn").format(domain=last_added),
+                type="primary",
+                use_container_width=True,
+                key=f"quick_deploy_{last_added}",
+            ):
+                tf_env = build_tf_env_with_mirror()
+                with st.spinner("Checking Terraform plugins..."):
+                    template_engine.ensure_shared_terraform(tf_runner, tf_env)
+
+                st.markdown(i18n.t("zone_settings.processing_site").format(domain=last_added))
+                site_dir = template_engine.generate_tf_files(last_added, last_data, global_defaults, False)
+                st.success(i18n.t("zone_settings.generated_success").format(folder=last_data.get("folder_name", last_added)))
+
+                log_window = st.empty()
+                success, _ = tf_runner.apply_site_with_healing(
+                    domain=last_added,
+                    site_data=last_data,
+                    site_dir=site_dir,
+                    tf_env=tf_env,
+                    cf_client=cf_client,
+                    log_window=log_window,
+                    generate_callback=template_engine.generate_tf_files,
+                    global_defaults=global_defaults,
+                    force_reissue_ssl=False,
+                )
+                if success:
+                    st.balloons()
+                    st.success(i18n.t("zone_settings.deploy_success").format(domain=last_added))
+                    cert_check_path = site_dir / "ssl" / "cert.pem"
+                    if cert_check_path.exists():
+                        st.info(i18n.t("zone_settings.deploy_cert_info").format(folder=last_data.get("folder_name", last_added)))
+                else:
+                    st.error(i18n.t("zone_settings.deploy_error").format(domain=last_added))
 
 
 # ==============================================================================
@@ -1225,7 +1403,7 @@ elif active_tab == "waf":
         config_mgr.save_config(st.session_state.config)
 
         current_site_data = st.session_state.config["sites"][selected_site]
-        tf_env = tf_runner.build_env(api_token)
+        tf_env = build_tf_env_with_mirror()
 
         with st.spinner("Checking Terraform plugins..."):
             template_engine.ensure_shared_terraform(tf_runner, tf_env)
@@ -1488,7 +1666,7 @@ elif active_tab == "tools":
                 if confirm_input.strip() != del_target:
                     st.error(i18n.t("tools.err_confirm_mismatch"))
                 else:
-                    tf_env = tf_runner.build_env(api_token)
+                    tf_env = build_tf_env_with_mirror()
                     log_window = st.empty()
 
                     # Формируем очередь на удаление: либо только 1 сайт, либо сайт + все его зеркала
