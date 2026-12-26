@@ -116,6 +116,16 @@ sites:
         content: docs.provider.example
         proxied: false         # [EN] Grey cloud (DNS Only) / [RU] Серое облако (DNS Only)
 
+    # [EN] Optional DNS TXT ownership verification tokens (@ apex, TTL Auto; never touches SPF/DKIM/DMARC)
+    # [RU] Опциональные DNS TXT-записи подтверждения прав (@, TTL Auto; SPF/DKIM/DMARC не затрагиваются)
+    verifications:
+      yandex:
+        - "yandex-verification: b8d2eb7c7183ed32"
+      google:
+        - "google-site-verification=exampleToken1234567890"
+      custom:
+        - "facebook-domain-verification=exampleCustomToken"
+
 
   # ----------------------------------------------------------------------------
   # 2. Cyrillic IDN Domain (.БЕЛ / .РФ) / Кириллический русскоязычный домен

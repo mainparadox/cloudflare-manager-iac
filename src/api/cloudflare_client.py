@@ -251,6 +251,50 @@ class CloudflareClient:
         except Exception as e:
             return False, str(e)
 
+    def list_dns_records(
+        self,
+        zone_id: str,
+        record_type: Optional[str] = None,
+    ) -> Tuple[bool, List[Dict[str, Any]], str]:
+        """
+        Lists DNS records in a zone via Cloudflare REST API v4 with full pagination.
+
+        Used to audit existing verification TXT records and resolve record IDs
+        (`<zone_id>/<record_id>`) for safe `terraform import` without touching
+        unmanaged mail/third-party records.
+
+        :param zone_id: Unique Cloudflare Zone identifier.
+        :param record_type: Optional DNS record type filter (e.g. 'TXT', 'A').
+        :return: Tuple containing (success_flag, records_list, error_message).
+        """
+        url = f"{self.BASE_URL}/zones/{zone_id}/dns_records"
+        records: List[Dict[str, Any]] = []
+        page = 1
+        try:
+            while True:
+                params: Dict[str, Any] = {"page": page, "per_page": 100}
+                if record_type:
+                    params["type"] = record_type.upper()
+
+                response = requests.get(url, headers=self.headers, params=params, timeout=15)
+                data = response.json()
+                if response.status_code != 200 or not data.get("success"):
+                    errors = data.get("errors") or [{"message": "Unknown error"}]
+                    return False, [], errors[0].get("message", "Failed to list DNS records")
+
+                batch = data.get("result") or []
+                records.extend(batch)
+
+                result_info = data.get("result_info") or {}
+                total_pages = int(result_info.get("total_pages") or 1)
+                if page >= total_pages or not batch:
+                    break
+                page += 1
+
+            return True, records, ""
+        except Exception as e:
+            return False, [], str(e)
+
     def delete_zone(self, zone_id: str) -> Tuple[bool, str]:
         """
         Deletes a DNS zone completely from the Cloudflare account.

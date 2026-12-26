@@ -24,6 +24,18 @@ from dotenv import load_dotenv
 from src.api.cloudflare_client import CloudflareClient
 from src.core.config_manager import ConfigManager
 from src.core.i18n import I18n
+from src.services.dns_verification import (
+    VERIFICATION_PROVIDERS,
+    build_verification_tf_id,
+    check_dns_txt_doh,
+    classify_cloudflare_txt,
+    format_migration_export,
+    is_apex_record,
+    normalize_verification_value,
+    normalize_verifications,
+    parse_verification_input,
+    strip_outer_quotes,
+)
 from src.services.template_engine import TemplateEngine, clean_subdomain_name, slugify_domain
 from src.services.terraform_runner import TerraformRunner
 
@@ -82,6 +94,26 @@ def cf_cloud_badge(proxied: bool, label: str = "") -> str:
         f'<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;'
         f'border-radius:999px;background:{bg};border:1px solid {border};vertical-align:middle;">'
         f'{svg}{text_html}</span>'
+    )
+
+
+def verification_pill(label: str, present: bool) -> str:
+    """Renders a compact status pill indicating search-engine TXT verification presence."""
+    if present:
+        bg = "rgba(22, 163, 74, 0.14)"
+        border = "rgba(22, 163, 74, 0.45)"
+        fg = "#15803D"
+        icon = "✓"
+    else:
+        bg = "rgba(148, 163, 184, 0.12)"
+        border = "rgba(148, 163, 184, 0.35)"
+        fg = "#64748B"
+        icon = "—"
+    return (
+        f'<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;'
+        f'border-radius:999px;background:{bg};border:1px solid {border};'
+        f'font-size:11.5px;font-weight:600;color:{fg};vertical-align:middle;">'
+        f'{label} {icon}</span>'
     )
 
 
@@ -263,6 +295,474 @@ def build_tf_env_with_mirror() -> dict:
     return tf_runner.build_env(api_token, use_mirror=use_mirror, cli_config_path=cli_config_path)
 
 
+def get_site_verifications_map(site_data: dict) -> dict:
+    """Returns a normalized {provider: [values]} dict for a site entry."""
+    grouped = {prov: [] for prov in VERIFICATION_PROVIDERS}
+    for rec in normalize_verifications(site_data.get("verifications")):
+        grouped[rec["provider"]].append(rec["content"])
+    return grouped
+
+
+def save_site_verifications(domain: str, verif_map: dict) -> None:
+    """Persists cleaned verification lists into config.yaml (omitting empty sections)."""
+    cleaned = {}
+    for prov in VERIFICATION_PROVIDERS:
+        items = [v for v in verif_map.get(prov, []) if v]
+        if items:
+            cleaned[prov] = items
+    if cleaned:
+        st.session_state.config["sites"][domain]["verifications"] = cleaned
+    else:
+        st.session_state.config["sites"][domain].pop("verifications", None)
+    config_mgr.save_config(st.session_state.config)
+
+
+def collect_verification_targets(site_data: dict, site_dir: Path, tf_env: dict) -> list:
+    """
+    Collects the union of desired and currently-tracked `verify_*` Terraform addresses.
+
+    Targeting this union ensures `terraform plan` and `terraform apply` handle additions,
+    updates, and removals of verification TXT records without touching any other resources.
+    """
+    desired = {
+        f"cloudflare_dns_record.{rec['tf_id']}"
+        for rec in normalize_verifications(site_data.get("verifications"))
+    }
+    tracked = {
+        addr
+        for addr in tf_runner.list_state_resources(site_dir, tf_env)
+        if addr.startswith("cloudflare_dns_record.verify_")
+    }
+    return sorted(desired | tracked)
+
+
+def audit_domain_cloudflare_txt(domain: str, site_data: dict, tf_env: dict) -> dict:
+    """
+    Audits live Cloudflare apex TXT records against config.yaml and local Terraform state.
+
+    Classifies each record so unmanaged mail records (SPF/DKIM/DMARC) are shown read-only
+    while recognized verification tokens can be imported safely into config and state.
+    """
+    zone_id = site_data.get("zone_id", "")
+    if not cf_client or not zone_id:
+        return {"ok": False, "error": i18n.t("verifications.audit_no_token")}
+
+    ok, remote_records, err = cf_client.list_dns_records(zone_id, record_type="TXT")
+    if not ok:
+        return {"ok": False, "error": err}
+
+    domain_puny = site_data.get("domain_puny", domain)
+    site_dir = SITES_DIR / site_data.get("folder_name", domain)
+    state_addrs = set(tf_runner.list_state_resources(site_dir, tf_env))
+    configured = normalize_verifications(site_data.get("verifications"))
+    configured_by_content = {r["content"]: r for r in configured}
+
+    unmanaged_verifs = []
+    unlinked_state = []
+    protected_records = []
+
+    for rec in remote_records:
+        if not is_apex_record(rec.get("name", ""), domain_puny):
+            continue
+        raw_content = strip_outer_quotes(str(rec.get("content", "")))
+        rec_id = str(rec.get("id", "")).strip()
+        if not raw_content:
+            continue
+
+        kind = classify_cloudflare_txt(raw_content)
+        if kind in ("protected_mail", "other"):
+            protected_records.append({"content": raw_content, "kind": kind})
+            continue
+
+        provider = "custom" if kind == "custom_candidate" else kind
+        norm_val, norm_err = normalize_verification_value(provider, raw_content)
+        if norm_err or not norm_val:
+            protected_records.append({"content": raw_content, "kind": "other"})
+            continue
+
+        if norm_val in configured_by_content:
+            tf_id = configured_by_content[norm_val]["tf_id"]
+            addr = f"cloudflare_dns_record.{tf_id}"
+            if addr not in state_addrs and rec_id:
+                unlinked_state.append(
+                    {
+                        "provider": configured_by_content[norm_val]["provider"],
+                        "content": norm_val,
+                        "record_id": rec_id,
+                        "resource_addr": addr,
+                        "import_id": f"{zone_id}/{rec_id}",
+                    }
+                )
+        else:
+            tf_id = build_verification_tf_id(provider, norm_val)
+            unmanaged_verifs.append(
+                {
+                    "provider": provider,
+                    "content": norm_val,
+                    "record_id": rec_id,
+                    "resource_addr": f"cloudflare_dns_record.{tf_id}",
+                    "import_id": f"{zone_id}/{rec_id}",
+                }
+            )
+
+    return {
+        "ok": True,
+        "unmanaged_verifs": unmanaged_verifs,
+        "unlinked_state": unlinked_state,
+        "protected_records": protected_records,
+    }
+
+
+def render_domain_verifications_manager(domain: str, key_prefix: str = "tab") -> None:
+    """
+    Renders the interactive DNS TXT verification manager for a single domain.
+
+    Includes list/delete, auto-normalizing add input with live preview, Cloudflare API
+    audit/import wizard, scoped `terraform plan` / `apply` (-target), and DoH check.
+    """
+    site_data = st.session_state.config.get("sites", {}).get(domain, {})
+    if not site_data:
+        return
+
+    verif_records = normalize_verifications(site_data.get("verifications"))
+    verif_map = get_site_verifications_map(site_data)
+    notice_key = f"{key_prefix}_verif_notice_{domain}"
+
+    if notice_key in st.session_state:
+        n_kind, n_msg = st.session_state.pop(notice_key)
+        if n_kind == "success":
+            st.success(n_msg)
+        elif n_kind == "warning":
+            st.warning(n_msg)
+        else:
+            st.info(n_msg)
+
+    provider_labels = {
+        "yandex": i18n.t("verifications.provider_yandex"),
+        "google": i18n.t("verifications.provider_google"),
+        "custom": i18n.t("verifications.provider_custom"),
+    }
+
+    if not verif_records:
+        st.info(i18n.t("verifications.empty_info"))
+    else:
+        for idx, rec in enumerate(verif_records):
+            c_prov, c_val, c_del = st.columns([1.8, 5.2, 0.7])
+            with c_prov:
+                st.markdown(f"**{provider_labels.get(rec['provider'], rec['provider'])}**")
+            with c_val:
+                st.code(rec["content"], language="text")
+            with c_del:
+                if st.button(
+                    "🗑️",
+                    key=f"{key_prefix}_del_verif_{domain}_{idx}_{rec['tf_id']}",
+                    help=i18n.t("verifications.delete_help"),
+                    use_container_width=True,
+                ):
+                    updated_map = get_site_verifications_map(site_data)
+                    updated_map[rec["provider"]] = [
+                        v for v in updated_map[rec["provider"]] if v != rec["content"]
+                    ]
+                    save_site_verifications(domain, updated_map)
+                    st.session_state[notice_key] = (
+                        "info",
+                        i18n.t("verifications.deleted_info").format(value=rec["content"]),
+                    )
+                    st.rerun()
+
+    # Reactive quick-add section with live normalization preview
+    st.markdown(f"**{i18n.t('verifications.add_title')}**")
+    add_c1, add_c2 = st.columns([1.8, 4.2])
+    with add_c1:
+        chosen_prov = st.selectbox(
+            i18n.t("verifications.provider_label"),
+            options=list(VERIFICATION_PROVIDERS),
+            format_func=lambda p: provider_labels[p],
+            key=f"{key_prefix}_verif_prov_{domain}",
+        )
+
+    placeholder_map = {
+        "yandex": i18n.t("verifications.input_placeholder_yandex"),
+        "google": i18n.t("verifications.input_placeholder_google"),
+        "custom": i18n.t("verifications.input_placeholder_custom"),
+    }
+    input_key = f"{key_prefix}_verif_input_{domain}"
+    clear_key = f"{key_prefix}_verif_clear_{domain}"
+    if st.session_state.pop(clear_key, False):
+        st.session_state[input_key] = ""
+
+    with add_c2:
+        raw_verif_input = st.text_area(
+            i18n.t("verifications.input_label"),
+            placeholder=placeholder_map[chosen_prov],
+            height=74,
+            key=input_key,
+        )
+
+    parsed_valid, parsed_rejected = parse_verification_input(chosen_prov, raw_verif_input)
+    if parsed_valid:
+        preview_lines = "\n".join(parsed_valid)
+        st.caption(i18n.t("verifications.preview_label"))
+        st.code(preview_lines, language="text")
+
+    err_i18n_map = {
+        "empty": "verifications.err_empty",
+        "protected_mail": "verifications.err_protected_mail",
+        "wrong_provider_google": "verifications.err_wrong_provider_google",
+        "wrong_provider_yandex": "verifications.err_wrong_provider_yandex",
+        "too_long": "verifications.err_too_long",
+    }
+    for bad_line, err_code in parsed_rejected:
+        st.error(f"`{bad_line}` — {i18n.t(err_i18n_map.get(err_code, 'verifications.err_empty'))}")
+
+    if st.button(
+        i18n.t("verifications.add_btn"),
+        key=f"{key_prefix}_verif_add_btn_{domain}",
+    ):
+        if not parsed_valid:
+            if not parsed_rejected:
+                st.error(i18n.t("verifications.err_empty"))
+        else:
+            existing_all = {r["content"] for r in verif_records}
+            added_items = []
+            for item in parsed_valid:
+                if item not in existing_all:
+                    verif_map[chosen_prov].append(item)
+                    existing_all.add(item)
+                    added_items.append(item)
+
+            if added_items:
+                save_site_verifications(domain, verif_map)
+                st.session_state[clear_key] = True
+                st.session_state[notice_key] = (
+                    "success",
+                    i18n.t("verifications.added_success").format(count=len(added_items), domain=domain),
+                )
+                st.rerun()
+            else:
+                st.info(i18n.t("verifications.already_exists_info"))
+
+    # Action bar: Cloudflare API Audit/Import, Scoped Plan, Scoped Apply, Live DoH Check
+    st.markdown(f"**{i18n.t('verifications.actions_title')}**")
+    b1, b2, b3, b4 = st.columns(4)
+    with b1:
+        do_audit = st.button(
+            i18n.t("verifications.btn_audit_cf"),
+            key=f"{key_prefix}_verif_audit_btn_{domain}",
+            use_container_width=True,
+        )
+    with b2:
+        do_plan = st.button(
+            i18n.t("verifications.btn_plan_txt"),
+            key=f"{key_prefix}_verif_plan_btn_{domain}",
+            use_container_width=True,
+        )
+    with b3:
+        do_apply = st.button(
+            i18n.t("verifications.btn_apply_txt"),
+            type="primary",
+            key=f"{key_prefix}_verif_apply_btn_{domain}",
+            use_container_width=True,
+        )
+    with b4:
+        do_doh = st.button(
+            i18n.t("verifications.btn_check_doh"),
+            key=f"{key_prefix}_verif_doh_btn_{domain}",
+            use_container_width=True,
+        )
+
+    audit_state_key = f"verif_audit_result_{domain}"
+    if do_audit:
+        tf_env = build_tf_env_with_mirror()
+        with st.spinner("Auditing Cloudflare TXT records..."):
+            st.session_state[audit_state_key] = audit_domain_cloudflare_txt(domain, site_data, tf_env)
+
+    audit_res = st.session_state.get(audit_state_key)
+    if audit_res:
+        if not audit_res.get("ok"):
+            st.error(i18n.t("verifications.audit_err").format(err=audit_res.get("error", "")))
+        else:
+            st.markdown(f"##### {i18n.t('verifications.audit_title')}")
+            protected_list = audit_res.get("protected_records", [])
+            unmanaged_list = audit_res.get("unmanaged_verifs", [])
+            unlinked_list = audit_res.get("unlinked_state", [])
+
+            st.caption(i18n.t("verifications.audit_protected_info").format(count=len(protected_list)))
+            if protected_list:
+                with st.expander(i18n.t("verifications.audit_protected_expander").format(count=len(protected_list))):
+                    for p_rec in protected_list:
+                        st.code(p_rec["content"], language="text")
+
+            if unmanaged_list:
+                st.warning(i18n.t("verifications.audit_unmanaged_title").format(count=len(unmanaged_list)))
+                selected_imports = []
+                for u_idx, item in enumerate(unmanaged_list):
+                    default_checked = item["provider"] in ("yandex", "google")
+                    chk = st.checkbox(
+                        f"[{provider_labels[item['provider']]}] `{item['content']}`",
+                        value=default_checked,
+                        key=f"{key_prefix}_imp_chk_{domain}_{u_idx}_{item['record_id']}",
+                    )
+                    if chk:
+                        selected_imports.append(item)
+
+                if selected_imports and st.button(
+                    i18n.t("verifications.audit_import_btn").format(count=len(selected_imports)),
+                    key=f"{key_prefix}_imp_exec_{domain}",
+                ):
+                    updated_map = get_site_verifications_map(site_data)
+                    existing_all = {r["content"] for r in verif_records}
+                    import_pairs = []
+                    for item in selected_imports:
+                        if item["content"] not in existing_all:
+                            updated_map[item["provider"]].append(item["content"])
+                            existing_all.add(item["content"])
+                        if item["record_id"]:
+                            import_pairs.append((item["resource_addr"], item["import_id"]))
+                    save_site_verifications(domain, updated_map)
+
+                    fresh_site = st.session_state.config["sites"][domain]
+                    tf_env = build_tf_env_with_mirror()
+                    with st.spinner("Importing records into Terraform state..."):
+                        template_engine.ensure_shared_terraform(tf_runner, tf_env)
+                        site_dir = template_engine.generate_tf_files(domain, fresh_site, global_defaults)
+                        log_win = st.empty()
+                        imp_ok, _ = tf_runner.import_resources_batch(site_dir, tf_env, import_pairs, log_win)
+
+                    st.session_state.pop(audit_state_key, None)
+                    if imp_ok:
+                        st.session_state[notice_key] = (
+                            "success",
+                            i18n.t("verifications.audit_import_success").format(count=len(selected_imports)),
+                        )
+                    else:
+                        st.session_state[notice_key] = (
+                            "warning",
+                            i18n.t("verifications.audit_import_partial").format(count=len(selected_imports)),
+                        )
+                    st.rerun()
+
+            if unlinked_list:
+                st.warning(i18n.t("verifications.audit_state_unlinked").format(count=len(unlinked_list)))
+                if st.button(
+                    i18n.t("verifications.audit_link_state_btn").format(count=len(unlinked_list)),
+                    key=f"{key_prefix}_link_state_{domain}",
+                ):
+                    tf_env = build_tf_env_with_mirror()
+                    import_pairs = [(x["resource_addr"], x["import_id"]) for x in unlinked_list]
+                    with st.spinner("Linking existing TXT records to Terraform state..."):
+                        template_engine.ensure_shared_terraform(tf_runner, tf_env)
+                        site_dir = template_engine.generate_tf_files(domain, site_data, global_defaults)
+                        log_win = st.empty()
+                        imp_ok, _ = tf_runner.import_resources_batch(site_dir, tf_env, import_pairs, log_win)
+                    st.session_state.pop(audit_state_key, None)
+                    if imp_ok:
+                        st.session_state[notice_key] = (
+                            "success",
+                            i18n.t("verifications.audit_import_success").format(count=len(unlinked_list)),
+                        )
+                    else:
+                        st.session_state[notice_key] = (
+                            "warning",
+                            i18n.t("verifications.audit_import_partial").format(count=len(unlinked_list)),
+                        )
+                    st.rerun()
+
+            if not unmanaged_list and not unlinked_list:
+                st.success(i18n.t("verifications.audit_all_synced"))
+
+    if do_plan:
+        tf_env = build_tf_env_with_mirror()
+        with st.spinner("Running terraform plan (TXT only)..."):
+            template_engine.ensure_shared_terraform(tf_runner, tf_env)
+            site_dir = template_engine.generate_tf_files(domain, site_data, global_defaults)
+            targets = collect_verification_targets(site_data, site_dir, tf_env)
+
+        if not targets:
+            st.info(i18n.t("verifications.plan_no_targets"))
+        else:
+            log_win = st.empty()
+            plan_code, _ = tf_runner.plan_site(site_dir, tf_env, log_win, targets=targets)
+            if plan_code == 0:
+                st.success(i18n.t("verifications.plan_no_changes"))
+            elif plan_code == 2:
+                st.warning(i18n.t("verifications.plan_has_changes"))
+            else:
+                st.error(i18n.t("verifications.plan_error"))
+
+    if do_apply:
+        tf_env = build_tf_env_with_mirror()
+        with st.spinner("Applying TXT verification records via Terraform..."):
+            template_engine.ensure_shared_terraform(tf_runner, tf_env)
+            site_dir = template_engine.generate_tf_files(domain, site_data, global_defaults)
+            targets = collect_verification_targets(site_data, site_dir, tf_env)
+
+        if not targets:
+            st.info(i18n.t("verifications.apply_no_targets"))
+        else:
+            log_win = st.empty()
+            ok, _ = tf_runner.apply_targets(
+                domain=domain,
+                site_data=site_data,
+                site_dir=site_dir,
+                tf_env=tf_env,
+                cf_client=cf_client,
+                log_window=log_win,
+                targets=targets,
+            )
+            st.session_state.pop(audit_state_key, None)
+            if ok:
+                st.balloons()
+                st.success(i18n.t("verifications.apply_success").format(domain=domain))
+            else:
+                st.error(i18n.t("verifications.apply_error").format(domain=domain))
+
+    if do_doh:
+        expected = [r["content"] for r in verif_records]
+        if not expected:
+            st.info(i18n.t("verifications.doh_empty"))
+        else:
+            domain_puny = site_data.get("domain_puny", domain)
+            with st.spinner(f"Querying DoH 1.1.1.1 & 8.8.8.8 for {domain_puny}..."):
+                report = check_dns_txt_doh(domain_puny, expected)
+
+            st.markdown(f"##### {i18n.t('verifications.doh_title')}")
+            if not report["cloudflare"]["ok"]:
+                st.warning(
+                    i18n.t("verifications.doh_resolver_err").format(
+                        resolver="Cloudflare 1.1.1.1", err=report["cloudflare"]["error"]
+                    )
+                )
+            if not report["google"]["ok"]:
+                st.warning(
+                    i18n.t("verifications.doh_resolver_err").format(
+                        resolver="Google 8.8.8.8", err=report["google"]["error"]
+                    )
+                )
+
+            all_ready = True
+            for chk in report["checks"]:
+                cf_mark = "✅ 1.1.1.1" if chk["in_cloudflare"] else "❌ 1.1.1.1"
+                gg_mark = "✅ 8.8.8.8" if chk["in_google"] else "❌ 8.8.8.8"
+                if chk["status"] == "both":
+                    st.success(f"`{chk['content']}` — {cf_mark} | {gg_mark}")
+                elif chk["status"] == "partial":
+                    all_ready = False
+                    st.warning(f"`{chk['content']}` — {cf_mark} | {gg_mark} ({i18n.t('verifications.doh_partial')})")
+                else:
+                    all_ready = False
+                    st.error(f"`{chk['content']}` — {cf_mark} | {gg_mark} ({i18n.t('verifications.doh_missing')})")
+
+            if all_ready:
+                st.success(i18n.t("verifications.doh_ready_all"))
+
+            live_union = sorted(set(report["cloudflare"]["records"]) | set(report["google"]["records"]))
+            if live_union:
+                with st.expander(i18n.t("verifications.doh_all_live_records").format(count=len(live_union))):
+                    for txt_val in live_union:
+                        st.code(txt_val, language="text")
+
+
 # State initialization: Ensure single source of truth is loaded in session state
 if "config" not in st.session_state:
     st.session_state.config = config_mgr.load_config()
@@ -298,7 +798,7 @@ if chosen_lang != st.session_state.locale:
     st.rerun()
 
 # Dynamic navigation mapped to dot-notation i18n keys
-menu_ids = ["dashboard", "add_domain", "zone_settings", "waf", "tools"]
+menu_ids = ["dashboard", "add_domain", "zone_settings", "verifications", "waf", "tools"]
 active_tab = st.sidebar.radio(
     i18n.t("nav.navigation"),
     options=menu_ids,
@@ -362,6 +862,9 @@ if active_tab == "dashboard":
             is_root_proxied = bool(eff_settings.get("proxied", True))
             root_proxy_lbl = i18n.t("subdomains.proxied_badge") if is_root_proxied else i18n.t("subdomains.dns_only_badge")
             root_proxy_pill = cf_cloud_badge(is_root_proxied, root_proxy_lbl)
+            site_verif_map = get_site_verifications_map(main_data)
+            ya_pill = verification_pill(i18n.t("dashboard.verif_yandex_short"), bool(site_verif_map["yandex"]))
+            gg_pill = verification_pill(i18n.t("dashboard.verif_google_short"), bool(site_verif_map["google"]))
 
             st.markdown(
                 f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:6px;">'
@@ -369,6 +872,8 @@ if active_tab == "dashboard":
                 f'<code style="font-size:12px;">[{cms_title}]</code>'
                 f'<code style="font-size:12px;">{ssl_badge.strip("`")}</code>'
                 f'{root_proxy_pill}'
+                f'{ya_pill}'
+                f'{gg_pill}'
                 f'</div>',
                 unsafe_allow_html=True,
             )
@@ -823,6 +1328,16 @@ elif active_tab == "zone_settings":
             t_path = site_data.get("target_path", "")
             st.info(i18n.t("zone_settings.redirect_single_info").format(domain=target, target=t_main, path=t_path))
 
+    # DOMAIN OWNERSHIP VERIFICATION (DNS TXT) PANEL FOR BOTH MAIN SITES AND REDIRECTS
+    if not is_global:
+        site_verifs = normalize_verifications(site_data.get("verifications"))
+        with st.expander(
+            i18n.t("verifications.zone_expander_title").format(count=len(site_verifs)),
+            expanded=False,
+        ):
+            st.caption(i18n.t("verifications.block_caption"))
+            render_domain_verifications_manager(target, key_prefix="zs")
+
     # PERSISTENT NAMESERVERS PANEL (AVAILABLE FOR BOTH MAIN SITES AND REDIRECTS)
     if not is_global:
         site_ns = list(site_data.get("name_servers", []))
@@ -1256,7 +1771,220 @@ elif active_tab == "add_domain":
 
 
 # ==============================================================================
-# 4. TAB: WAF & FIREWALL
+# 4. TAB: DOMAIN VERIFICATIONS (DNS TXT)
+# ==============================================================================
+elif active_tab == "verifications":
+    st.title(i18n.t("verifications.title"))
+    st.caption(i18n.t("verifications.subtitle"))
+
+    all_domains = list(sites.keys())
+    if not all_domains:
+        st.info(i18n.t("verifications.no_sites"))
+        st.stop()
+
+    # --- SECTION 1: FLEET PORTFOLIO SUMMARY, BULK AUDIT & MIGRATION EXPORT ---
+    with st.container(border=True):
+        st.subheader(i18n.t("verifications.fleet_title"))
+        st.caption(i18n.t("verifications.fleet_caption"))
+
+        total_domains = len(all_domains)
+        yandex_count = 0
+        google_count = 0
+        total_txt_count = 0
+        fleet_rows = []
+
+        for d_name, d_data in sites.items():
+            v_map = get_site_verifications_map(d_data)
+            has_ya = bool(v_map["yandex"])
+            has_gg = bool(v_map["google"])
+            if has_ya:
+                yandex_count += 1
+            if has_gg:
+                google_count += 1
+            all_vals = v_map["yandex"] + v_map["google"] + v_map["custom"]
+            total_txt_count += len(all_vals)
+            fleet_rows.append(
+                {
+                    "domain": d_name,
+                    "type": d_data.get("type", "main"),
+                    "has_yandex": has_ya,
+                    "has_google": has_gg,
+                    "yandex_cnt": len(v_map["yandex"]),
+                    "google_cnt": len(v_map["google"]),
+                    "custom_cnt": len(v_map["custom"]),
+                    "values_preview": " | ".join(all_vals) if all_vals else "—",
+                }
+            )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(i18n.t("verifications.metric_domains"), total_domains)
+        m2.metric(i18n.t("verifications.metric_yandex"), f"{yandex_count} / {total_domains}")
+        m3.metric(i18n.t("verifications.metric_google"), f"{google_count} / {total_domains}")
+        m4.metric(i18n.t("verifications.metric_total_txt"), total_txt_count)
+
+        filter_opts = ["all", "missing_yandex", "missing_google", "main_only", "redirects_only"]
+        chosen_filter = st.radio(
+            i18n.t("verifications.filter_label"),
+            options=filter_opts,
+            format_func=lambda f: i18n.t(f"verifications.filter_{f}"),
+            horizontal=True,
+            key="verif_fleet_filter",
+        )
+
+        filtered_rows = []
+        for row in fleet_rows:
+            if chosen_filter == "missing_yandex" and row["has_yandex"]:
+                continue
+            if chosen_filter == "missing_google" and row["has_google"]:
+                continue
+            if chosen_filter == "main_only" and row["type"] != "main":
+                continue
+            if chosen_filter == "redirects_only" and row["type"] != "redirect":
+                continue
+            filtered_rows.append(
+                {
+                    i18n.t("verifications.col_domain"): row["domain"],
+                    i18n.t("verifications.col_type"): row["type"],
+                    i18n.t("verifications.col_yandex"): f"✅ ({row['yandex_cnt']})" if row["has_yandex"] else "—",
+                    i18n.t("verifications.col_google"): f"✅ ({row['google_cnt']})" if row["has_google"] else "—",
+                    i18n.t("verifications.col_custom"): str(row["custom_cnt"]) if row["custom_cnt"] else "—",
+                    i18n.t("verifications.col_values"): row["values_preview"],
+                }
+            )
+
+        st.dataframe(filtered_rows, use_container_width=True, hide_index=True)
+
+        # Fleet-wide audit against Cloudflare API for pre-existing verification TXT records
+        if st.button(i18n.t("verifications.bulk_audit_btn"), key="verif_bulk_audit_btn"):
+            if not cf_client:
+                st.error(i18n.t("verifications.audit_no_token"))
+            else:
+                tf_env = build_tf_env_with_mirror()
+                bulk_findings = {}
+                with st.spinner(i18n.t("verifications.bulk_audit_spinner")):
+                    for d_name, d_data in sites.items():
+                        if not d_data.get("zone_id"):
+                            continue
+                        res = audit_domain_cloudflare_txt(d_name, d_data, tf_env)
+                        if res.get("ok") and (res["unmanaged_verifs"] or res["unlinked_state"]):
+                            bulk_findings[d_name] = res
+                st.session_state["verif_bulk_audit_findings"] = bulk_findings
+
+        bulk_findings = st.session_state.get("verif_bulk_audit_findings")
+        if bulk_findings is not None:
+            if not bulk_findings:
+                st.success(i18n.t("verifications.bulk_audit_clean"))
+            else:
+                total_unmanaged = sum(
+                    len([x for x in v["unmanaged_verifs"] if x["provider"] in ("yandex", "google")])
+                    + len(v["unlinked_state"])
+                    for v in bulk_findings.values()
+                )
+                st.warning(
+                    i18n.t("verifications.bulk_audit_found").format(
+                        domains=len(bulk_findings), records=total_unmanaged
+                    )
+                )
+                for d_name, res in bulk_findings.items():
+                    items_txt = [
+                        f"`{x['content']}`"
+                        for x in (res["unmanaged_verifs"] + res["unlinked_state"])
+                    ]
+                    if items_txt:
+                        st.markdown(f"- **{d_name}**: " + ", ".join(items_txt))
+
+                if total_unmanaged > 0 and st.button(
+                    i18n.t("verifications.bulk_import_btn"),
+                    type="primary",
+                    key="verif_bulk_import_exec",
+                ):
+                    tf_env = build_tf_env_with_mirror()
+                    imported_total = 0
+                    log_win = st.empty()
+                    with st.spinner("Importing discovered TXT records across fleet..."):
+                        template_engine.ensure_shared_terraform(tf_runner, tf_env)
+                        for d_name, res in bulk_findings.items():
+                            d_data = st.session_state.config["sites"].get(d_name)
+                            if not d_data:
+                                continue
+                            v_map = get_site_verifications_map(d_data)
+                            existing_all = {r["content"] for r in normalize_verifications(d_data.get("verifications"))}
+                            pairs = []
+
+                            for item in res["unmanaged_verifs"]:
+                                if item["provider"] not in ("yandex", "google"):
+                                    continue
+                                if item["content"] not in existing_all:
+                                    v_map[item["provider"]].append(item["content"])
+                                    existing_all.add(item["content"])
+                                if item["record_id"]:
+                                    pairs.append((item["resource_addr"], item["import_id"]))
+                                imported_total += 1
+
+                            for item in res["unlinked_state"]:
+                                if item["record_id"]:
+                                    pairs.append((item["resource_addr"], item["import_id"]))
+                                imported_total += 1
+
+                            save_site_verifications(d_name, v_map)
+                            if pairs:
+                                fresh_site = st.session_state.config["sites"][d_name]
+                                site_dir = template_engine.generate_tf_files(d_name, fresh_site, global_defaults)
+                                tf_runner.import_resources_batch(site_dir, tf_env, pairs, log_win)
+
+                    st.session_state.pop("verif_bulk_audit_findings", None)
+                    st.success(i18n.t("verifications.bulk_import_done").format(count=imported_total))
+                    st.rerun()
+
+        # Portable migration export (Markdown / BIND zone / CSV)
+        with st.expander(i18n.t("verifications.export_expander"), expanded=False):
+            exp_fmt = st.radio(
+                i18n.t("verifications.export_format_label"),
+                options=["markdown", "bind", "csv"],
+                format_func=lambda x: {"markdown": "Markdown", "bind": "BIND Zone (.txt)", "csv": "CSV"}[x],
+                horizontal=True,
+                key="verif_export_fmt",
+            )
+            exported_text = format_migration_export(sites, fmt=exp_fmt)
+            code_lang = "markdown" if exp_fmt == "markdown" else ("text" if exp_fmt == "bind" else "csv")
+            ext_map = {"markdown": "md", "bind": "zone.txt", "csv": "csv"}
+            st.code(exported_text, language=code_lang)
+            st.download_button(
+                label=i18n.t("verifications.export_download_btn"),
+                data=exported_text.encode("utf-8"),
+                file_name=f"dns_verifications.{ext_map[exp_fmt]}",
+                mime="text/plain",
+                key="verif_export_dl",
+            )
+
+    # --- SECTION 2: SINGLE-DOMAIN MANAGEMENT ---
+    st.markdown("---")
+    with st.container(border=True):
+        st.subheader(i18n.t("verifications.domain_section_title"))
+
+        def format_verif_domain(d_name: str) -> str:
+            d_data = sites.get(d_name, {})
+            v_map = get_site_verifications_map(d_data)
+            ya_ic = "✅" if v_map["yandex"] else "—"
+            gg_ic = "✅" if v_map["google"] else "—"
+            d_type = d_data.get("type", "main")
+            ya_lbl = i18n.t("dashboard.verif_yandex_short")
+            gg_lbl = i18n.t("dashboard.verif_google_short")
+            return f"{d_name} [{d_type}]  ({ya_lbl}: {ya_ic} | {gg_lbl}: {gg_ic})"
+
+        selected_verif_domain = st.selectbox(
+            i18n.t("verifications.select_domain"),
+            options=all_domains,
+            format_func=format_verif_domain,
+            key="verif_selected_domain",
+        )
+
+        st.caption(i18n.t("verifications.block_caption"))
+        render_domain_verifications_manager(selected_verif_domain, key_prefix="tab")
+
+
+# ==============================================================================
+# 5. TAB: WAF & FIREWALL
 # ==============================================================================
 elif active_tab == "waf":
     st.title(i18n.t("waf.title"))

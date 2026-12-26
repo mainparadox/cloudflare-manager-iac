@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from src.api.cloudflare_client import CloudflareClient
 from src.core.i18n import I18n
+from src.services.dns_verification import is_apex_record, normalize_verifications, strip_outer_quotes
 
 
 class TerraformRunner:
@@ -152,6 +153,196 @@ class TerraformRunner:
         process.wait()
         return process.returncode, full_log
     
+    def list_state_resources(self, site_dir: Path, tf_env: Dict[str, str]) -> List[str]:
+        """
+        Returns all Terraform resource addresses currently tracked in a workspace's state.
+
+        Non-blocking silent helper used to build safe `-target` lists (including removed
+        verification resources pending destroy) and skip already-imported records.
+        """
+        state_file = site_dir / "terraform.tfstate"
+        if not site_dir.exists() or not state_file.exists():
+            return []
+        try:
+            res = subprocess.run(
+                [str(self.binary_path), "state", "list"],
+                cwd=str(site_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=tf_env,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                return []
+            return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        except Exception:
+            return []
+
+    def import_resources_batch(
+        self,
+        site_dir: Path,
+        tf_env: Dict[str, str],
+        import_pairs: List[Tuple[str, str]],
+        log_window: Any,
+    ) -> Tuple[bool, str]:
+        """
+        Initializes the workspace and imports one or more existing Cloudflare resources into state.
+
+        :param import_pairs: List of (terraform_resource_address, provider_v5_import_id).
+        """
+        full_log = ""
+        tf_exe_str = str(self.binary_path)
+
+        init_code, full_log = self.run_cmd([tf_exe_str, "init", "-no-color"], site_dir, tf_env, log_window, full_log)
+        if init_code != 0:
+            return False, full_log
+
+        existing_state = set(self.list_state_resources(site_dir, tf_env))
+        all_ok = True
+        for resource_addr, import_id in import_pairs:
+            if resource_addr in existing_state:
+                continue
+            code, full_log = self.run_cmd(
+                [tf_exe_str, "import", "-no-color", resource_addr, import_id],
+                site_dir,
+                tf_env,
+                log_window,
+                full_log,
+            )
+            if code != 0:
+                all_ok = False
+        return all_ok, full_log
+
+    def plan_site(
+        self,
+        site_dir: Path,
+        tf_env: Dict[str, str],
+        log_window: Any,
+        targets: Optional[List[str]] = None,
+    ) -> Tuple[int, str]:
+        """
+        Executes `terraform plan -detailed-exitcode` with optional scoped `-target` filters.
+
+        Exit codes:
+            0 = Infrastructure matches configuration (no changes).
+            2 = Non-empty plan ready for review/apply.
+            1 = Execution or validation error.
+        """
+        full_log = ""
+        tf_exe_str = str(self.binary_path)
+
+        init_code, full_log = self.run_cmd([tf_exe_str, "init", "-no-color"], site_dir, tf_env, log_window, full_log)
+        if init_code != 0:
+            return 1, full_log
+
+        plan_cmd = [tf_exe_str, "plan", "-no-color", "-detailed-exitcode"]
+        for addr in (targets or []):
+            plan_cmd.append(f"-target={addr}")
+
+        return self.run_cmd(plan_cmd, site_dir, tf_env, log_window, full_log)
+
+    def _heal_duplicate_txt_records(
+        self,
+        domain: str,
+        site_data: Dict[str, Any],
+        site_dir: Path,
+        tf_env: Dict[str, str],
+        cf_client: Optional[CloudflareClient],
+        log_window: Any,
+        full_log: str,
+    ) -> Tuple[bool, str]:
+        """
+        Reconciles Cloudflare Error 81058 (identical DNS TXT record already exists) by
+        importing matching apex TXT records into Terraform state before retrying apply.
+        """
+        zone_id = site_data.get("zone_id", "")
+        if not cf_client or not zone_id:
+            return False, full_log
+
+        expected = normalize_verifications(site_data.get("verifications"))
+        if not expected:
+            return False, full_log
+
+        ok, remote_records, _ = cf_client.list_dns_records(zone_id, record_type="TXT")
+        if not ok or not remote_records:
+            return False, full_log
+
+        domain_puny = site_data.get("domain_puny", domain)
+        remote_by_content: Dict[str, str] = {}
+        for rec in remote_records:
+            if not is_apex_record(rec.get("name", ""), domain_puny):
+                continue
+            val = strip_outer_quotes(str(rec.get("content", "")))
+            rec_id = str(rec.get("id", "")).strip()
+            if val and rec_id and val not in remote_by_content:
+                remote_by_content[val] = rec_id
+
+        existing_state = set(self.list_state_resources(site_dir, tf_env))
+        tf_exe_str = str(self.binary_path)
+        imported_any = False
+
+        for item in expected:
+            resource_addr = f"cloudflare_dns_record.{item['tf_id']}"
+            rec_id = remote_by_content.get(item["content"])
+            if rec_id and resource_addr not in existing_state:
+                import_target = f"{zone_id}/{rec_id}"
+                msg = self.i18n.t("healing.importing").format(resource=resource_addr, target=import_target)
+                full_log += f"\n{msg}\n"
+                log_window.code(full_log, language="bash")
+                code, full_log = self.run_cmd(
+                    [tf_exe_str, "import", "-no-color", resource_addr, import_target],
+                    site_dir,
+                    tf_env,
+                    log_window,
+                    full_log,
+                )
+                if code == 0:
+                    imported_any = True
+
+        return imported_any, full_log
+
+    def apply_targets(
+        self,
+        domain: str,
+        site_data: Dict[str, Any],
+        site_dir: Path,
+        tf_env: Dict[str, str],
+        cf_client: Optional[CloudflareClient],
+        log_window: Any,
+        targets: List[str],
+    ) -> Tuple[bool, str]:
+        """
+        Applies only explicitly targeted Terraform resources (e.g. verification TXT records)
+        without touching unrelated zone settings, WAF rulesets, or SSL certificates.
+        """
+        full_log = ""
+        tf_exe_str = str(self.binary_path)
+
+        init_code, full_log = self.run_cmd([tf_exe_str, "init", "-no-color"], site_dir, tf_env, log_window, full_log)
+        if init_code != 0:
+            return False, full_log
+
+        apply_cmd = [tf_exe_str, "apply", "-auto-approve", "-no-color"]
+        for addr in targets:
+            apply_cmd.append(f"-target={addr}")
+
+        apply_code, full_log = self.run_cmd(apply_cmd, site_dir, tf_env, log_window, full_log)
+
+        if apply_code != 0 and ("81058" in full_log or "identical record already exists" in full_log.lower()):
+            conflict_msg = f"\n[SELF-HEALING] {self.i18n.t('healing.txt_duplicate')}\n"
+            full_log += conflict_msg
+            log_window.code(full_log, language="bash")
+            imported_any, full_log = self._heal_duplicate_txt_records(
+                domain, site_data, site_dir, tf_env, cf_client, log_window, full_log
+            )
+            if imported_any:
+                full_log += f"\n{self.i18n.t('healing.retry_apply')}\n"
+                apply_code, full_log = self.run_cmd(apply_cmd, site_dir, tf_env, log_window, full_log)
+
+        return (apply_code == 0), full_log
+
     def destroy_site(
         self,
         site_dir: Path,
@@ -306,5 +497,19 @@ class TerraformRunner:
             # Retry Apply to issue fresh certificate
             full_log += f"\n{self.i18n.t('healing.retry_apply')}\n"
             apply_code, full_log = self.run_cmd(apply_cmd, site_dir, tf_env, log_window, full_log)
+
+        # =========================================================================
+        # SELF-HEALING 4: ERROR 81058 (Duplicate DNS TXT verification record)
+        # =========================================================================
+        if apply_code != 0 and ("81058" in full_log or "identical record already exists" in full_log.lower()):
+            dup_msg = f"\n[SELF-HEALING] {self.i18n.t('healing.txt_duplicate')}\n"
+            full_log += dup_msg
+            log_window.code(full_log, language="bash")
+            imported_any, full_log = self._heal_duplicate_txt_records(
+                domain, site_data, site_dir, tf_env, cf_client, log_window, full_log
+            )
+            if imported_any:
+                full_log += f"\n{self.i18n.t('healing.retry_apply')}\n"
+                apply_code, full_log = self.run_cmd(apply_cmd, site_dir, tf_env, log_window, full_log)
 
         return (apply_code == 0), full_log

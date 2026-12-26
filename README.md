@@ -19,7 +19,7 @@
 4. [Prerequisites & Installation](#4-prerequisites--installation)
 5. [Cloudflare API Token Configuration](#5-cloudflare-api-token-configuration)
 6. [Operational Manual & Workflows](#6-operational-manual--workflows)
-7. [Self-Healing State Reconciliation Trio](#7-self-healing-state-reconciliation-trio)
+7. [Self-Healing State Reconciliation Loops](#7-self-healing-state-reconciliation-loops)
 8. [Origin CA vs Let's Encrypt Architecture](#8-origin-ca-vs-lets-encrypt-architecture)
 9. [Enterprise Free-Tier WAF Hardening](#9-enterprise-free-tier-waf-hardening)
 10. [Hosting Integration (ISPmanager / Nginx)](#10-hosting-integration-ispmanager--nginx)
@@ -54,6 +54,7 @@ graph TD
         Runner -.->|API Error 20217: Container Collision| AutoImport[Automated State Import]
         Runner -.->|API Error 1010: Cyrillic IDN Validation| AutoRegen[Dynamic Template Fallback]
         Runner -.->|API Error 1014: Out-of-band Revocation| StatePurge[Zombie State Eviction state rm]
+        Runner -.->|API Error 81058: Duplicate Verification TXT| AutoImportTxt[Automated TXT Record Import]
     end
 
     Runner -->|Declarative State Execution| CF_Cloud[Cloudflare Global Edge Network]
@@ -78,6 +79,7 @@ The execution supervisor continuously intercepts downstream provider errors and 
 * **Error 20217 (Ruleset Phase Collision):** When Cloudflare pre-creates default ruleset containers, creation throws 20217. The engine queries the REST API v4, maps phase identifiers, executes `terraform import`, and redeploys smoothly.
 * **Error 1010 (IDN Wildcard Hostname Rejection):** Cloudflare Origin CA rejects wildcard SANs (`*.xn--...`) on select Cyrillic internationalized zones. The engine switches on `no_wildcard=True`, dynamically re-renders manifests, and converges state.
 * **Error 1014 (Out-of-band Certificate Revocation):** When certificates are manually deleted via the Cloudflare web UI, local state contains dead references. The engine purges the dead resource via `terraform state rm` and provisions fresh cryptographic keys.
+* **Error 81058 (Duplicate DNS TXT Verification Record):** When a verification TXT record already exists in Cloudflare outside Terraform state, the runner queries live TXT records via API, runs `terraform import`, and completes apply without duplicates.
 
 ### 4. Domain Representation Matrix
 The compiler manages three distinct representations for every domain:
@@ -101,17 +103,19 @@ cloudflare-iac-portal/
 │   │   ├── en.yaml              # Complete English translation catalog
 │   │   └── ru.yaml              # Complete Russian translation catalog
 │   └── services/
+│       ├── dns_verification.py  # TXT verification normalization, SPF/DKIM guard, DoH & migration export
 │       ├── template_engine.py   # Jinja2 HCL compiler & Domain Representation Matrix
-│       └── terraform_runner.py  # Self-healing process supervisor & line-buffering streaming sink
+│       └── terraform_runner.py  # Self-healing supervisor, scoped plan/-target & line-buffered logs
 ├── _templates/                  # Declarative Jinja2 HCL templates (.tf.j2)
 │   ├── cache_rules.tf.j2        # Edge Bypass Cache rule for Joomla /api/* (TUF Automated Updates)
 │   ├── dns_rules.tf.j2          # Authoritative @, www, and custom subdomains (A / CNAME, proxied)
 │   ├── firewall_rulesets.tf.j2  # 5-rule WAF suite + Rate Limiting module
-│   ├── ip_access_rules.tf.j2    # Zero-quota IP Access allowlist rules
+│   ├── ip_access_rules.tf.j2    # Zero-quota IP Access allowlist rules (+ Joomla TUF updater IP)
 │   ├── origin_ssl.tf.j2         # Automated 15-year Origin CA certificate & RSA-2048 keypair
 │   ├── provider.tf.j2           # Provider registry declarations (Cloudflare v5.x, TLS, Local)
 │   ├── redirect_rules.tf.j2     # Single Redirect edge dynamic forwarding rulesets
 │   ├── variables.tf.j2          # Scoped tenant variable declarations
+│   ├── verification_dns.tf.j2   # Isolated apex DNS TXT ownership verification records
 │   └── zone_settings.tf.j2      # Transport layer security & TLS 1.3 edge baseline
 ├── _shared_tf/                  # Centralized Terraform core (TF_DATA_DIR execution hub)
 ├── tf_plugin_cache/             # Shared global filesystem cache for downloaded provider binaries
@@ -174,7 +178,7 @@ To grant the orchestrator authority to manage zones, WAF rules, and certificates
 | :--- | :--- | :--- | :--- |
 | **Account** | `Account Settings` | **Read** | 🚨 **MANDATORY:** Resolves Account ID dynamically via REST API for zone provisioning. |
 | **Zone** | `Zone` | **Edit** | Authorizes DNS zone discovery, new tenant onboarding, and zone proxy pause/resume. |
-| **Zone** | `DNS` | **Edit** | Provisions authoritative DNS records (`@`, `www`, and custom `A`/`CNAME` subdomains). |
+| **Zone** | `DNS` | **Edit** | Provisions and audits authoritative DNS records (`@`, `www`, custom `A`/`CNAME` subdomains, and verification `TXT` records). |
 | **Zone** | `DNS Settings` | **Edit** | Manages zone-level resolver and DNSSEC parameters. |
 | **Zone** | `Zone Settings` | **Edit** | Enforces TLS 1.3, Always HTTPS, Security Level, and BIC toggles. |
 | **Zone** | `Zone WAF` | **Edit** | 🚨 **MANDATORY:** Accesses Rulesets API v5. Prevents HTTP 403 on custom firewall deployment. |
@@ -211,7 +215,7 @@ streamlit run app.py
 Access the application at `http://localhost:8501`. The control plane inspects the client's `Accept-Language` HTTP header and automatically loads English or Russian.
 
 ### Tab 1: Projects (Dashboard)
-* **Real-time Health Audits:** Displays operational cards with status badges (🟢 Active / 🔴 Inactive), CMS tags, **Cloudflare Orange/Grey SVG Cloud proxy pills**, real server IPs, and Zone IDs.
+* **Real-time Health Audits:** Displays operational cards with status badges (🟢 Active / 🔴 Inactive), CMS tags, **Cloudflare Orange/Grey SVG Cloud proxy pills**, search-engine TXT verification badges (`Yandex ✓/—`, `Google ✓/—`), real server IPs, and Zone IDs.
 * **Certificate Badges:** `[🔒 Origin CA (15 yrs)]` (active and pinned), `[🛡️ Custom SSL]` (override protected), `[⚪ No SSL Issued]` (pending first deployment).
 * **Subdomains & Topology Correlation:** Displays custom subdomains with Orange/Grey SVG cloud badges and hierarchical mirror trees underneath their primary parent domains:
   `└── 🟢 ↪️ mirror.com (Redirect to example.com/promo)`
@@ -224,6 +228,7 @@ Access the application at `http://localhost:8501`. The control plane inspects th
 * **Granular Policy Override:** Modifying a setting on a specific domain saves an override in `custom_settings`. Global fleet updates respect individual overrides unless explicitly cleared via the **Reset to Global Defaults** button.
 * **Reactive SSL Origin CA Management:** The SSL controls operate outside blocking forms (`st.form`). Checking **Force reissue** or toggling **Custom SSL** persists immediately and primes Terraform without intermediary clicks.
 * **Reactive Subdomains Management (Extra DNS Records):** Add, toggle proxy (Orange/Grey SVG cloud + native switch), or delete arbitrary `A` and `CNAME` subdomains (with automatic main-IP inheritance, Cyrillic Punycode encoding, and stable `sub_<slug>` Terraform resource IDs).
+* **Domain Ownership Verification (DNS TXT) Expander:** Quick per-domain view/edit panel for Yandex/Google/custom TXT tokens with scoped `Plan`/`Apply` and DoH verification directly inside the domain card.
 
 ### Tab 3: Add Domain / Project Onboarding
 * **3 Onboarding Modes:** Register a **Main Site**, a **Mirror Domain (Redirect)**, or attach a **Subdomain** (`A` / `CNAME`) directly to an existing main site (plus optional comma-separated bulk subdomains when creating a new main site).
@@ -231,26 +236,36 @@ Access the application at `http://localhost:8501`. The control plane inspects th
 * **CMS Architecture Profiling:** Generates tailored configurations for Joomla, WordPress, PrestaShop 1.6, PrestaShop 1.7/8.x, or Static HTML.
 * **Zero-Touch Provisioning:** Direct REST API calls register the zone on Cloudflare, fetch designated nameservers, configure the Single Source of Truth (`config.yaml`), and output nameservers for domain registrar configuration.
 
-### Tab 4: Firewall (WAF) & Access Control
+### Tab 4: Verification (DNS TXT)
+Centralized, zero-risk management of apex DNS TXT ownership records for **Yandex Webmaster**, **Google Search Console**, and custom providers across all domains (`main` and `redirect`):
+* **Portfolio Coverage Summary & Filters:** Fleet-wide metrics and filterable table (*Missing Yandex*, *Missing Google*, *Main Sites Only*, *Redirects Only*).
+* **Multi-Token Lists & Smart Normalization:** Stores structured `verifications: { yandex: [...], google: [...], custom: [...] }` per domain. Pasting a bare token auto-prepends `yandex-verification: ` or `google-site-verification=`, strips stray whitespace/quotes without duplicating prefixes, and blocks mail-authentication records (`v=spf1`, `v=DMARC1`, `v=DKIM1`) from accidental inclusion.
+* **Cloudflare API Audit & Import:** Single-domain and fleet-wide live TXT audits separate protected mail/third-party records (read-only) from existing verification tokens, allowing one-click import into `config.yaml` and `terraform.tfstate`.
+* **Scoped `Plan` & `Apply` (`-target`):** Renders isolated `verification_dns.tf` resources with deterministic content-hashed IDs (`verify_<provider>_<hash8>`, `type = "TXT"`, `name = "@"`, `ttl = 1`, `comment = "Managed by IaC: ..."`). Scoped **Plan (TXT Only)** and **Apply (TXT Only)** operate exclusively on verification resources without touching WAF, SSL, or routing records.
+* **Live DNS Propagation Check (DoH):** Queries both **Cloudflare (`1.1.1.1`)** and **Google (`8.8.8.8`)** DNS-over-HTTPS endpoints to confirm global visibility before clicking *Verify*.
+* **DNS Migration Export:** Copyable and downloadable fleet-wide TXT backups in **Markdown**, **BIND Zone (.txt)**, and **CSV** formats.
+
+### Tab 5: Firewall (WAF) & Access Control
 * **Zero-Quota IP Allowlists (IP Access Rules):** Whitelists office and administrator IP addresses without consuming the strict Free-tier limit of 5 WAF rules. Includes a single-click **Detect My Current IP** lookup utility.
 * **Full Expression Editor:** Provides fine-grained editing for all 5 security rules and rate-limiting thresholds with automated syntax validation and factory reset capabilities.
 
-### Tab 5: Admin Utilities (Cache Purge, Proxy Pause & Cascade Decommissioning)
+### Tab 6: Admin Utilities (Cache Purge, Proxy Pause & Cascade Decommissioning)
 * **Edge Cache Eviction (`Purge Everything` & `Purge by URL`):** Instant worldwide cache invalidation via direct REST API calls in `<500ms` (requires `Zone | Cache Purge | Purge`). Supports full-zone eviction (`@`, `www`, and all subdomains) as well as Free-Plan selective URL purging.
 * **Cloudflare Proxy Control (Pause / Resume API):** Instantly pauses or resumes Cloudflare proxying (`PATCH /zones/{id}`) for a single site or **all main sites at once** (bypassing proxy for `@`, `www`, and all subdomains without running Terraform or resetting per-subdomain proxy preferences), plus live status inspection with Orange/Grey SVG clouds.
 * **Cascade Tenant Decommissioning:** Safe teardown via `terraform destroy`, Cloudflare zone deletion via API, local directory cleanup, and optional cascade removal of dependent mirror domains.
 
 ---
 
-## 7. Self-Healing State Reconciliation Trio
+## 7. Self-Healing State Reconciliation Loops
 
-The `TerraformRunner` (`src/services/terraform_runner.py`) encapsulates automated recovery circuits for the three most common Cloudflare provider failures:
+The `TerraformRunner` (`src/services/terraform_runner.py`) encapsulates automated recovery circuits for the four most common Cloudflare provider failures:
 
 | Failure Mode & Error Code | Root Cause / API Behavior | Autonomous Self-Healing Action |
 | :--- | :--- | :--- |
 | **Error 20217**<br>`Ruleset Collision` | Cloudflare auto-provisions hidden empty ruleset containers upon zone activation. Subsequent declarative creation throws 20217. | Runner catches 20217, queries `GET /zones/{id}/rulesets`, maps phases to HCL resource names, executes targeted `terraform import`, and retries. |
 | **Error 1010**<br>`Cyrillic Wildcard Rejection` | Cloudflare Origin CA fails to validate wildcard certs (`*.domain`) for specific IDN/Cyrillic zones (`.бел` / `.рф`). | Runner catches 1010, calls back `TemplateEngine` with `no_wildcard=True`, dynamically regenerates HCL manifests, and redeploys without interruption. |
 | **Error 1014**<br>`Out-of-band Revocation Drift` | Certificate was deleted or revoked manually via the Cloudflare web UI. Local Terraform state holds a dead zombie resource causing 1014 during refresh. | Runner catches 1014, invokes `terraform state rm` to evict the zombie state reference, requests fresh cryptographic keypairs, and converges state. |
+| **Error 81058**<br>`Duplicate Verification TXT` | An identical apex verification TXT record already exists in Cloudflare outside Terraform state. | Runner catches 81058, queries `list_dns_records(zone_id, "TXT")`, matches normalized values, executes `terraform import`, and retries apply. |
 
 ---
 
@@ -289,8 +304,7 @@ Our Jinja2 template (`_templates/firewall_rulesets.tf.j2`) optimizes protection 
 
 > [!TIP]
 > **Joomla 5.4 / 6.x Automated Updates (TUF) Compatibility:**
-> For the `joomla` profile, Rule #1 is promoted to a high-priority **`Skip`** rule on `starts_with(http.request.uri.path, "/api/index.php/v1/joomlaupdate/")` (bypassing remaining custom rules, rate limiting, managed rules, BIC, and Security Level), while Geo-Filter and Threat Score > 14 are merged into Rule #2 to stay strictly within Cloudflare Free Plan's 5-rule cap. In parallel, `_templates/cache_rules.tf.j2` enforces **`Bypass Cache`** for `/api/`.
-> *Free Plan Note:* Basic **Bot Fight Mode** runs outside the Ruleset Engine and cannot be skipped via WAF rules (`http_request_sbfm` requires Pro+). If Bot Fight Mode intercepts `autoupdate.joomla.org`, disable it on the zone or whitelist the updater IP via `whitelist_ips`.
+> For the `joomla` profile, Rule #1 is promoted to a high-priority **`Skip`** rule on `starts_with(http.request.uri.path, "/api/index.php/v1/joomlaupdate/")` (bypassing remaining custom rules, rate limiting, managed rules, BIC, and Security Level), while Geo-Filter and Threat Score > 14 are merged into Rule #2 (with a shared `not cf.client.bot` exemption for verified SEO crawlers, strictly within Cloudflare Free Plan's 5-rule cap). In parallel, `_templates/cache_rules.tf.j2` enforces **`Bypass Cache`** for `/api/`, and `_templates/ip_access_rules.tf.j2` automatically whitelists the official `Joomla.org` TUF updater IP (`52.14.131.139`) via zero-quota `IP Access Rules` so Free-tier **Bot Fight Mode** does not block automated updates.
 
 ---
 
@@ -375,7 +389,7 @@ Because all incoming traffic is proxied through Cloudflare Anycast edge nodes, w
 **A:** The portal features built-in network diagnostics. If direct connectivity is blocked, open the **Network Routing** expander in Zone Settings and select an active regional mirror (e.g., *Selectel*, *TF.org.ru*, *Yandex Cloud*). The portal dynamically writes a local `terraform.rc` configuration injecting the mirror without mutating system-level settings.
 
 #### Q: What happens to domain email (Google Workspace, Yandex 360, Mail.ru)?
-**A:** Mail protocols (SMTP/IMAP/POP3) cannot traverse the Cloudflare HTTP proxy. The portal manages only apex (`@`) and `www` A-records. Pre-existing MX, SPF (TXT), and DKIM records are **never modified or removed**. Always verify that MX and mail records are configured with **DNS Only (Grey Cloud)** in the Cloudflare dashboard.
+**A:** Mail protocols (SMTP/IMAP/POP3) cannot traverse the Cloudflare HTTP proxy. The portal manages only explicitly declared resources (`@`, `www`, custom subdomains, and isolated `verify_*` ownership TXT records). Pre-existing MX, SPF (`v=spf1`), DKIM, and DMARC records are **never modified or removed** and are explicitly guarded against accidental addition in the Verification tab. Always verify that MX and mail records are configured with **DNS Only (Grey Cloud)** in the Cloudflare dashboard.
 
 #### Q: Why did DNS records not appear immediately after adding a domain?
 **A:** By design. The **Add Domain** tab only handles zone registration and nameserver discovery. Authoritative DNS records, SSL certificates, and WAF rulesets are compiled and deployed together when executing Terraform from the **Zone Settings** tab.

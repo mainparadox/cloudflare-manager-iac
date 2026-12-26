@@ -1,8 +1,24 @@
 # ==============================================================================
 # TRUSTED IP ACCESS RULES (ALLOWLIST - DOES NOT CONSUME 5-RULE WAF QUOTA)
 # ==============================================================================
+{% if joomla_tuf_ips %}
 
+# Official Joomla.org Automated Updates Server (TUF): bypasses Free-tier Bot Fight Mode,
+# which runs outside the Ruleset Engine and ignores custom WAF skip rules.
+{% for ip in joomla_tuf_ips %}
+resource "cloudflare_access_rule" "joomla_tuf_autoupdate_{{ loop.index }}" {
+  zone_id = var.zone_id
+  mode    = "whitelist"
+  notes   = "Joomla.org Automated Updates Server (TUF): {{ ip }}"
+  configuration = {
+    target = "ip"
+    value  = "{{ ip }}"
+  }
+}
+{% endfor %}
+{% endif %}
 {% for ip in whitelist_ips %}
+
 resource "cloudflare_access_rule" "whitelist_ip_{{ loop.index }}" {
   zone_id = var.zone_id
   mode    = "whitelist"

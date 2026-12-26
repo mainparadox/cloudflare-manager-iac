@@ -20,6 +20,13 @@ from pathlib import Path
 from typing import Any, Dict, List
 from jinja2 import Environment, FileSystemLoader
 
+from src.services.dns_verification import normalize_verifications
+
+# Official Joomla.org Automated Updates (TUF) outgoing server IP(s).
+# Whitelisted via Cloudflare IP Access Rules for Joomla sites because Free-tier
+# Bot Fight Mode runs outside the Ruleset Engine and ignores custom WAF skip rules.
+JOOMLA_TUF_UPDATE_IPS: tuple[str, ...] = ("52.14.131.139",)
+
 
 def slugify_domain(text: str) -> str:
     """
@@ -253,8 +260,17 @@ class TemplateEngine:
             default_ip=site_data.get("ip", ""),
             parent_domain=domain,
         )
+        verifications = normalize_verifications(site_data.get("verifications"))
         # Edge redirects always require Cloudflare proxy; main sites honor settings.proxied (default True)
         root_proxied = True if site_data.get("type") != "main" else bool(settings.get("proxied", True))
+        is_joomla = str(site_data.get("cms", "")).lower() == "joomla"
+        joomla_tuf_ips = list(JOOMLA_TUF_UPDATE_IPS) if is_joomla else []
+        tuf_ip_set = set(joomla_tuf_ips)
+        whitelist_ips = [
+            str(ip).strip()
+            for ip in site_data.get("whitelist_ips", [])
+            if str(ip).strip() and str(ip).strip() not in tuf_ip_set
+        ]
         context = {
             "zone_id": site_data.get('zone_id'),
             "ip": site_data.get('ip', ''),
@@ -264,8 +280,10 @@ class TemplateEngine:
             "cms": site_data.get('cms', ''),
             "target_site": site_data.get('target_site', ''),
             "target_path": site_data.get('target_path', ''),
-            "whitelist_ips": site_data.get("whitelist_ips", []),
+            "joomla_tuf_ips": joomla_tuf_ips,
+            "whitelist_ips": whitelist_ips,
             "subdomains": subdomains,
+            "verifications": verifications,
             "custom_waf": site_data.get('custom_waf', {}),
             "settings": settings,
             "no_wildcard": no_wildcard,
@@ -282,12 +300,11 @@ class TemplateEngine:
             ]
 
             # Bypass edge caching on /api/* for Joomla Web Services & Automated Updates (TUF)
-            if str(site_data.get("cms", "")).lower() == "joomla":
+            if is_joomla:
                 templates.append(("cache_rules.tf.j2", "cache_rules.tf"))
 
-            # Conditionally inject IP firewall access lists if whitelists are defined
-            whitelist_ips = site_data.get("whitelist_ips", [])
-            if whitelist_ips:
+            # Inject IP Access Rules for user whitelists and Joomla TUF auto-update allowlist
+            if whitelist_ips or joomla_tuf_ips:
                 templates.append(("ip_access_rules.tf.j2", "ip_access_rules.tf"))
 
             cert_file_path = site_dir / "ssl" / "cert.pem"
@@ -311,6 +328,10 @@ class TemplateEngine:
                 ("dns_rules.tf.j2", "dns_rules.tf"),
                 ("redirect_rules.tf.j2", "redirect_rules.tf"),
             ]
+
+        # Domain ownership verification TXT records (@ apex) apply to both main and redirect zones
+        if verifications:
+            templates.append(("verification_dns.tf.j2", "verification_dns.tf"))
 
         # ARCHITECTURE (Phase 1: In-Memory Validation Gate):
         # Render all templates in-memory before modifying the filesystem.

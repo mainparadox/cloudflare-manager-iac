@@ -1,0 +1,21 @@
+# ==============================================================================
+# DOMAIN OWNERSHIP VERIFICATION TXT RECORDS (@ APEX)
+#
+# ARCHITECTURE:
+#   Each verification token is declared as an independent `cloudflare_dns_record`
+#   with a deterministic content-derived resource ID (`verify_<provider>_<hash>`).
+#   Unmanaged TXT records in the zone (SPF, DKIM, DMARC, third-party) remain
+#   completely untouched by Terraform.
+# ==============================================================================
+{% for rec in verifications %}
+
+resource "cloudflare_dns_record" "{{ rec.tf_id }}" {
+  zone_id = var.zone_id
+  name    = "@"
+  type    = "TXT"
+  content = {{ rec.content | tojson }}
+  ttl     = 1
+  comment = {{ rec.comment | tojson }}
+  tags    = []
+}
+{% endfor %}

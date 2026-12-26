@@ -30,19 +30,19 @@ resource "cloudflare_ruleset" "custom_waf_rules" {
       action      = "managed_challenge"
       {% set threat_expr = custom_waf.rule_3 if (custom_waf and custom_waf.rule_3) else '(cf.threat_score gt 14)' %}
       {% if custom_waf and custom_waf.rule_1 %}
-      {% set geo_expr = custom_waf.rule_1 %}
+      {% set combined_expr = '(' ~ custom_waf.rule_1 ~ ') or (' ~ threat_expr ~ ')' %}
       description = "Geo Filter (Custom) & Threat Score"
       {% elif settings.geo_filter == 'by_only' %}
-      {% set geo_expr = '(ip.src.country ne "BY") and (not cf.client.bot)' %}
+      {% set combined_expr = '((ip.src.country ne "BY") or (' ~ threat_expr ~ ')) and (not cf.client.bot)' %}
       description = "Block Non-BY (Allow SEO) & High Threat Score"
       {% elif settings.geo_filter == 'by_ru' %}
-      {% set geo_expr = '(not ip.src.country in {"BY" "RU"}) and (not cf.client.bot)' %}
+      {% set combined_expr = '((not ip.src.country in {"BY" "RU"}) or (' ~ threat_expr ~ ')) and (not cf.client.bot)' %}
       description = "Block Non-BY/RU (Allow SEO) & High Threat Score"
       {% else %}
-      {% set geo_expr = '(not ip.src.country in {"BY" "RU"}) and (ip.src.continent ne "EU") and (not cf.client.bot)' %}
+      {% set combined_expr = '(((not ip.src.country in {"BY" "RU"}) and (ip.src.continent ne "EU")) or (' ~ threat_expr ~ ')) and (not cf.client.bot)' %}
       description = "Block Non-BY/RU/EU (Allow SEO) & High Threat Score"
       {% endif %}
-      expression  = {{ ('(' ~ geo_expr ~ ') or (' ~ threat_expr ~ ')') | tojson }}
+      expression  = {{ combined_expr | tojson }}
       enabled     = true
     },
 
